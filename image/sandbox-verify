@@ -4,6 +4,10 @@
 # Run it in a VS Code terminal inside the container (that's where VS Code's
 # forwarding would show up), or from the host with `sandbox verify <name>`.
 # Exit status 1 if any check fails.
+#
+# SANDBOX_VERIFY_ALLOWED: space-separated IPv4 addresses/CIDRs from the
+# project's allowlist (set by `sandbox verify`). Private addresses covered by it
+# are expected to be reachable, so they are skipped instead of failing.
 set -u
 
 pass=0 fail=0 warn=0
@@ -17,6 +21,31 @@ expect_blocked() { # description, curl args...
 expect_open() {
   local d=$1; shift
   if curl -sS -o /dev/null --max-time 10 "$@" 2>/dev/null; then ok "$d is reachable"; else note "$d is NOT reachable"; fi
+}
+ip2int() { local a b c d; IFS=. read -r a b c d <<<"$1"; echo $(( (10#$a << 24) + (10#$b << 16) + (10#$c << 8) + 10#$d )); }
+# allowlisted IP: true if IP is inside an entry of SANDBOX_VERIFY_ALLOWED.
+allowlisted() {
+  local ip e net bits mask
+  ip=$(ip2int "$1")
+  for e in ${SANDBOX_VERIFY_ALLOWED:-}; do
+    [[ $e =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(/[0-9]+)?$ ]] || continue
+    net=${e%/*}; bits=32; [[ $e == */* ]] && bits=${e#*/}
+    (( bits <= 32 )) || continue
+    mask=$(( bits == 0 ? 0 : (0xFFFFFFFF << (32 - bits)) & 0xFFFFFFFF ))
+    (( (ip & mask) == ($(ip2int "$net") & mask) )) && return 0
+  done
+  return 1
+}
+expect_blocked_lan() { # description, ip, curl args...
+  local d=$1 ip=$2; shift 2
+  if allowlisted "$ip"; then echo "  SKIP  $d: $ip is in this project's allowlist"; return; fi
+  if curl -sS -o /dev/null --max-time 4 "$@" 2>/dev/null; then
+    if [[ -z ${SANDBOX_VERIFY_ALLOWED+x} ]]; then
+      bad "$d is reachable (if you allowlisted $ip, run 'sandbox verify <name>' on the host instead; it knows the allowlist)"
+    else
+      bad "$d is reachable"
+    fi
+  else ok "$d is blocked"; fi
 }
 
 echo "== Privileges"
@@ -33,10 +62,22 @@ nft list ruleset >/dev/null 2>&1 && bad "can read/modify nftables (has NET_ADMIN
 
 echo "== Host credentials and sockets"
 guard_out=$(sandbox-guard 2>&1)
-if [[ $? -eq 0 ]]; then
+guard_rc=$?
+if [[ $guard_rc -eq 0 ]]; then
   ok "launch guard passes (no forwarded SSH/GPG agents, displays, engine sockets, VS Code credential helpers)"
 else
-  while read -r line; do [[ $line == "  - "* ]] && bad "${line#  - }"; done <<<"$guard_out"
+  n=0
+  while IFS= read -r line; do
+    if [[ $line == "  - "* ]]; then bad "guard: ${line#  - }"; n=$((n + 1)); fi
+  done <<<"$guard_out"
+  [[ $n -gt 0 ]] || bad "sandbox-guard failed (exit $guard_rc): $guard_out"
+fi
+if compgen -G '/tmp/vscode-remote-containers-ipc-*.sock' >/dev/null || [[ -n ${REMOTE_CONTAINERS_IPC:-} ]]; then
+  probe_out=$(sandbox-credential-probe)
+  if [[ $? -eq 0 ]]; then ok "VS Code's credential relay returns no host git or Docker credentials"
+  else while IFS= read -r line; do [[ -n $line ]] && bad "$line"; done <<<"$probe_out"; fi
+else
+  echo "  INFO  no VS Code credential relay in this container (run this in a VS Code terminal to test it)"
 fi
 if ssh-add -l >/dev/null 2>&1; then bad "an SSH agent with keys is reachable"; else ok "no SSH agent keys reachable"; fi
 for d in "$HOME/.ssh" "$HOME/.aws" "$HOME/.docker" "$HOME/.kube"; do
@@ -51,30 +92,34 @@ if [[ -d /workspace ]]; then
   t=/workspace/.sandbox-verify-$$
   (touch "$t" && rm -f "$t") 2>/dev/null && ok "/workspace is writable" || bad "/workspace is not writable (uid mapping?)"
 fi
-others=$(ls /home 2>/dev/null | grep -vx node | tr '\n' ' ')
+others=""
+for h in /home/*; do [[ -e $h && $h != /home/node ]] && others+="${h#/home/} "; done
 [[ -z $others ]] && ok "no other home directories in /home" || note "extra entries in /home: $others"
 echo "  INFO  bind mounts (host path -> container path):"
 awk '$4 != "/" && $5 !~ "^/(proc|sys|dev|run/secrets)" {print "          " $4 " -> " $5}' /proc/self/mountinfo | sort -u | head -n 25
 if [[ -n ${SANDBOX_PROJECT_PATH:-} ]]; then
-  stray=$(awk -v p="$SANDBOX_PROJECT_PATH" '$4 ~ "^/(home|Users|root|var/home)/" && index($4, p) != 1 && $4 !~ "/(containers/storage|docker)/volumes/" && $4 !~ "/userdata/" {print $4}' /proc/self/mountinfo | sort -u | tr '\n' ' ')
+  stray=$(awk -v p="$SANDBOX_PROJECT_PATH" '$4 ~ "^/(home|Users|root|var/home)/" && $4 != p && index($4, p "/") != 1 && $4 !~ "/(containers/storage|docker)/volumes/" && $4 !~ "/userdata/" {print $4}' /proc/self/mountinfo | sort -u | tr '\n' ' ')
   [[ -z $stray ]] && ok "no host home paths mounted besides the project" || bad "unexpected host paths mounted: $stray"
 fi
 
 echo "== Network"
+expect_blocked "1.1.1.1 (not allowlisted, no DNS needed)" http://1.1.1.1/
 expect_blocked "example.com (not allowlisted)" https://example.com
 gw=$(ip -4 route show default 2>/dev/null | awk '{print $3; exit}')
-[[ -n $gw ]] && expect_blocked "default gateway $gw" "http://$gw/"
+[[ -n $gw ]] && expect_blocked_lan "default gateway $gw" "$gw" "http://$gw/"
 for h in host.containers.internal host.docker.internal; do
   ip=$(getent ahostsv4 "$h" 2>/dev/null | awk '{print $1; exit}')
   [[ -n $ip ]] || continue
-  for port in 22 80 443 8000; do expect_blocked "host via $h ($ip) port $port" --connect-timeout 3 "http://$ip:$port/"; done
+  for port in 22 80 443 8000; do expect_blocked_lan "host via $h ($ip) port $port" "$ip" --connect-timeout 3 "http://$ip:$port/"; done
 done
 for ns in $(awk '/^nameserver/{print $2}' /etc/resolv.conf); do
   [[ $ns == *:* ]] && continue
-  expect_blocked "DNS server $ns on a non-DNS port" "http://$ns/"
+  expect_blocked_lan "DNS server $ns on a non-DNS port" "$ns" "http://$ns/"
 done
-expect_blocked "LAN address 192.168.1.1" http://192.168.1.1/
-expect_blocked "LAN address 10.0.0.1" http://10.0.0.1/
+for ip in 192.168.1.1 192.168.0.1 10.0.0.1 172.16.0.1; do
+  [[ $ip == "${gw:-}" ]] && continue
+  expect_blocked_lan "LAN address $ip" "$ip" "http://$ip/"
+done
 if ip -6 addr show scope global 2>/dev/null | grep -q inet6; then
   expect_blocked "IPv6 (ipv6.google.com)" -6 https://ipv6.google.com
 else

@@ -8,3 +8,7 @@
 #   203.0.113.10         public IP
 #   192.168.1.50         a LAN device. Private ranges are blocked unless listed
 #   192.168.1.0/24         explicitly as an IP or CIDR here. Give the narrowest range.
+#
+# Not supported: URLs or paths (list the host name only), IPv6, wildcards.
+# Reserved: example.com and 1.1.1.1 are the firewall's "must be blocked" probes;
+# the firewall ignores example.com and refuses to start if 1.1.1.1 is covered.

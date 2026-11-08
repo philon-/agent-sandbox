@@ -65,13 +65,15 @@ selinux_on() {
   [ "$OS" = Linux ] && command -v selinuxenabled >/dev/null 2>&1 && selinuxenabled
 }
 
-abspath() { (cd "$1" 2>/dev/null && pwd -P) || return 1; }
+# Canonical path of an existing directory: absolute, symlinks and ".." resolved.
+abspath() { (cd -P -- "$1" 2>/dev/null && pwd -P) || return 1; }
 
-# is_within CHILD PARENT: true if CHILD is PARENT or below it.
-is_within() { case "$1/" in "$2"/*) return 0 ;; *) return 1 ;; esac; }
+# is_within CHILD PARENT: true if CHILD is PARENT or below it (both canonical).
+is_within() { case "$1/" in "${2%/}"/*) return 0 ;; *) return 1 ;; esac; }
 
 json_str() {
   local s=$1
+  case $s in *[[:cntrl:]]*) die "value contains a control character (tab, newline, ...): $(printf '%q' "$s")" ;; esac
   s=${s//\\/\\\\}
   s=${s//\"/\\\"}
   printf '"%s"' "$s"
@@ -90,27 +92,56 @@ load_project() {
   # shellcheck disable=SC1091
   . "$c/sandbox.env"
   [ "${SANDBOX_NAME:-}" = "$1" ] || die "$c/sandbox.env has SANDBOX_NAME='${SANDBOX_NAME:-}', expected '$1'"
+  [ -n "${SANDBOX_PROJECT_PATH:-}" ] || die "$c/sandbox.env does not set SANDBOX_PROJECT_PATH"
   : "${SANDBOX_CPUS:=$SANDBOX_DEFAULT_CPUS}" "${SANDBOX_MEMORY:=$SANDBOX_DEFAULT_MEMORY}" \
     "${SANDBOX_PIDS:=$SANDBOX_DEFAULT_PIDS}" "${SANDBOX_EXTENSIONS:=}" \
     "${SANDBOX_GIT_NAME:=}" "${SANDBOX_GIT_EMAIL:=}"
+  check_limits "$SANDBOX_CPUS" "$SANDBOX_MEMORY" "$SANDBOX_PIDS" "$c/sandbox.env: "
   CFG=$c
 }
 
-# Refuse project paths that would expose the sandbox machinery or too much of
-# the disk to the agent.
+check_limits() { # cpus memory pids [message prefix]
+  [[ $1 =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "${4:-}CPUs must be a number like 4 or 2.5 (got '$1')"
+  [[ $2 =~ ^[0-9]+[kmgKMG]?$ ]] || die "${4:-}memory must look like 8g (got '$2')"
+  [[ $3 =~ ^[0-9]+$ ]] || die "${4:-}PID limit must be a whole number (got '$3')"
+}
+
+# The projects dir itself must be a dedicated folder: not /, not your home or a
+# parent of it, and not a system directory. Prints its canonical path.
+projects_root() {
+  local root home
+  root=$(abspath "$SANDBOX_PROJECTS_DIR") || die "projects dir $SANDBOX_PROJECTS_DIR does not exist"
+  home=$(abspath "$HOME") || die "HOME ($HOME) does not exist"
+  [ "$root" != / ] || die "SANDBOX_PROJECTS_DIR must not be /"
+  is_within "$home" "$root" && die "SANDBOX_PROJECTS_DIR ($root) is your home directory or contains it; use a dedicated folder such as ~/Documents/Development"
+  if ! is_within "$root" "$home"; then
+    case "$root/" in
+      /etc/*|/usr/*|/bin/*|/sbin/*|/lib/*|/lib32/*|/lib64/*|/libx32/*|/boot/*|/dev/*|/proc/*|/sys/*|/run/*|/var/*|/root/*|\
+      /System/*|/Library/*|/Applications/*|/private/etc/*|/private/var/*)
+        die "SANDBOX_PROJECTS_DIR ($root) is a system directory" ;;
+    esac
+  fi
+  echo "$root"
+}
+
+# Refuse project paths that would expose the sandbox machinery, your
+# configuration or too much of the disk to the agent. $1 must be canonical.
 check_project_path() {
-  local p=$1 configs repo
-  case $p in *[\",\\]*|*$'\n'*) die "project path must not contain quotes, commas, backslashes or newlines: $p" ;; esac
+  local p=$1 root configs home rel
+  case $p in *[\",\\]*|*[[:cntrl:]]*) die "project path must not contain quotes, commas, backslashes or control characters: $p" ;; esac
+  case $p in /*) ;; *) die "project path must be absolute: $p" ;; esac
+  root=$(projects_root) || exit 1
+  home=$(abspath "$HOME")
   configs=$(abspath "$SANDBOX_CONFIGS_DIR" || echo "$SANDBOX_CONFIGS_DIR")
-  repo=$SANDBOX_REPO
-  [ "$p" != / ] || die "refusing to sandbox /"
-  [ "$p" != "$(abspath "$HOME")" ] || die "refusing to sandbox your home directory"
-  [ "$p" != "$(abspath "$SANDBOX_PROJECTS_DIR" || echo -)" ] || die "refusing to sandbox the whole projects dir ($p); pick one project"
+  [ "$p" != "$root" ] || die "refusing to sandbox the whole projects dir ($p); pick one project folder inside it"
+  is_within "$p" "$root" || die "$p is outside the projects dir ($root). Only folders inside it can be sandboxed (move the project there, or change SANDBOX_PROJECTS_DIR in $SANDBOX_CONFIG_FILE)"
+  rel=${p#"$root"/}
+  case "/$rel/" in */.*) die "refusing to sandbox a hidden folder or a folder inside one: $p" ;; esac
   is_within "$configs" "$p" && die "$p contains the configs dir ($configs); the agent could rewrite its own sandbox config"
-  is_within "$repo" "$p" && die "$p contains the claude-sandbox repo ($repo); the agent could rewrite the sandbox tooling"
+  is_within "$SANDBOX_REPO" "$p" && die "$p contains the claude-sandbox repo ($SANDBOX_REPO); the agent could rewrite the sandbox tooling"
   is_within "$p" "$configs" && die "$p is inside the configs dir"
-  is_within "$p" "$repo" && die "$p is inside the claude-sandbox repo"
-  is_within "$(abspath "$HOME")" "$p" && die "$p contains your home directory"
+  is_within "$p" "$SANDBOX_REPO" && die "$p is inside the claude-sandbox repo"
+  is_within "$home" "$p" && die "$p contains your home directory"
   return 0
 }
 
@@ -125,10 +156,22 @@ net_name() { echo "sandbox-$1-net"; }
 
 render() {
   load_project "$1"
+  local canon
+  canon=$(abspath "$SANDBOX_PROJECT_PATH") \
+    || die "project path does not exist: $SANDBOX_PROJECT_PATH (fix SANDBOX_PROJECT_PATH in $CFG/sandbox.env)"
+  if [ "$canon" != "$SANDBOX_PROJECT_PATH" ]; then
+    info "project path $SANDBOX_PROJECT_PATH resolves to $canon; using that"
+    SANDBOX_PROJECT_PATH=$canon
+  fi
   check_project_path "$SANDBOX_PROJECT_PATH"
-  [ -d "$SANDBOX_PROJECT_PATH" ] || warn "project path does not exist (yet): $SANDBOX_PROJECT_PATH"
+  # Validate here, not only in json_str: json_str runs inside $(...) where die
+  # would only end the subshell and leave a half-valid file behind.
+  local v
+  for v in "$SANDBOX_REPO" "$SANDBOX_EXTENSIONS" "$SANDBOX_GIT_NAME" "$SANDBOX_GIT_EMAIL"; do
+    case $v in *[[:cntrl:]]*) die "$CFG/sandbox.env or the repo path contains a control character (tab, newline, ...): $(printf '%q' "$v")" ;; esac
+  done
 
-  local rtname z="" dc="$CFG/.devcontainer" ext e first=1
+  local rtname z="" dc="$CFG/.devcontainer" ext e
   rtname=$(runtime)
   selinux_on && z=",z"
   mkdir -p "$dc"
@@ -238,11 +281,9 @@ cmd_new() {
       *) die "unknown option $1" ;;
     esac
   done
-  [ -d "$path" ] || die "project directory not found: $path (create or clone it first, or pass --path)"
-  path=$(abspath "$path")
+  path=$(abspath "$path") || die "project directory not found: $path (create or clone it first, or pass --path)"
   check_project_path "$path"
-  [[ $cpus =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "--cpus must be a number"
-  [[ $mem =~ ^[0-9]+[kmgKMG]?$ ]] || die "--memory must look like 8g"
+  check_limits "$cpus" "$mem" "$SANDBOX_DEFAULT_PIDS" ""
 
   local c; c=$(cfg_dir "$name")
   [ ! -e "$c/sandbox.env" ] || die "$c already exists; edit $c/sandbox.env and run 'sandbox regen $name'"
@@ -270,53 +311,80 @@ Created sandbox '$name'
   config  : $c
 Next:
   sandbox open $name        # opens it in the hardened VS Code instance, inside the container
-Inside the container, once:
-  claude /login   (or log in from the Claude panel)
-  gh auth login   (fine-grained PAT, see README)
-  sandbox-verify
+Then, in a terminal of that VS Code window (it runs inside the container):
+  sandbox-verify   every line should be PASS
+  claude           log in when asked (or sign in from the Claude panel)
+  gh auth login    only if the agent should push (fine-grained token, see README)
 EOF
 }
 
 cmd_regen() {
-  local n
+  local n f rc=0
   if [ "${1:-}" = --all ]; then
-    for n in "$SANDBOX_CONFIGS_DIR"/*/sandbox.env; do
-      [ -f "$n" ] || continue
-      n=$(basename "$(dirname "$n")")
-      render "$n"
+    for f in "$SANDBOX_CONFIGS_DIR"/*/sandbox.env; do
+      [ -f "$f" ] || continue
+      n=$(basename "$(dirname "$f")")
+      # A subshell per project, so one project's settings can't leak into the next.
+      ( render "$n" ) || { warn "could not render '$n' (see the error above)"; rc=1; }
     done
   else
     [ -n "${1:-}" ] || die "usage: sandbox regen <name>|--all"
     render "$1"
   fi
-  info "rebuild open containers to apply: VS Code > 'Dev Containers: Rebuild Container'"
+  info "to apply: in each open sandbox window run 'Dev Containers: Rebuild Container'"
+  return $rc
 }
 
 cmd_net_up() {
   load_project "${1:?usage: sandbox net-up <name>}"
-  local net state z="" restarted=0 i
+  local net state z="" restarted=0 i image spec have ids
   net=$(net_name "$SANDBOX_NAME")
   selinux_on && z=",z"
+  case $CFG in *:*|*,*) die "the configs dir path must not contain ':' or ',': $CFG" ;; esac
   [ -f "$CFG/allowlist.txt" ] || : >"$CFG/allowlist.txt"
-  rt image inspect "$(base_image)" >/dev/null 2>&1 \
+  image=$(rt image inspect -f '{{.Id}}' "$(base_image)" 2>/dev/null) \
     || die "base image $(base_image) not found; run: sandbox build-base"
 
+  # The config dir is mounted (read-only), not the single allowlist file: editors
+  # save by replacing the file, and a file mount would keep showing the old one.
+  local args=(run -d --name "$net"
+    --label "claude-sandbox=$SANDBOX_NAME" --label claude-sandbox.role=net
+    --user 0 --cap-drop=ALL --cap-add=NET_ADMIN
+    --security-opt=no-new-privileges --read-only --tmpfs /run --tmpfs /tmp
+    --pids-limit=64 --memory=128m
+    --sysctl net.ipv6.conf.all.disable_ipv6=1 --sysctl net.ipv6.conf.default.disable_ipv6=1
+    -v "$CFG:/etc/sandbox/project:ro$z"
+    --entrypoint /usr/local/bin/sandbox-firewall)
+  # pasta: no gateway-to-host mapping, no port forwarding from the namespace to the host.
+  [ "$(runtime)" = podman ] && args+=(--network "pasta:--no-map-gw,-T,none,-U,none")
+  # Fingerprint of the sidecar definition plus the exact base image. A sidecar
+  # created from an older image or an older version of this script is replaced.
+  spec=$(printf '%s\n' "${args[@]}" "$image" | cksum | awk '{print $1}')
+
   state=$(rt inspect -f '{{.State.Status}}' "$net" 2>/dev/null || echo missing)
+  if [ "$state" != missing ]; then
+    have=$(rt inspect -f '{{index .Config.Labels "claude-sandbox.netspec"}}' "$net" 2>/dev/null || true)
+    if [ "$have" != "$spec" ]; then
+      if [ -n "$(containers "$SANDBOX_NAME" dev --filter status=running)" ]; then
+        warn "firewall sidecar $net is outdated (base image or sandbox version changed) but its dev container is running."
+        warn "To update it: close the VS Code window, run 'sandbox down $SANDBOX_NAME', and open the project again."
+      else
+        info "replacing outdated firewall sidecar $net (base image or sandbox version changed)"
+        # Stopped dev containers are tied to the old network namespace; VS Code
+        # recreates them (state lives in volumes, the image is kept).
+        ids=$(containers "$SANDBOX_NAME" dev)
+        [ -z "$ids" ] || rt rm -f $ids >/dev/null
+        rt rm -f "$net" >/dev/null
+        state=missing
+      fi
+    fi
+  fi
+
   case $state in
     running) ;;
     missing)
-      local args
-      args=(run -d --name "$net"
-        --label "claude-sandbox=$SANDBOX_NAME" --label claude-sandbox.role=net
-        --user 0 --cap-drop=ALL --cap-add=NET_ADMIN
-        --security-opt=no-new-privileges --read-only --tmpfs /run --tmpfs /tmp
-        --pids-limit=64 --memory=128m
-        -v "$CFG/allowlist.txt:/etc/sandbox/allowlist.d/project.txt:ro$z"
-        --entrypoint /usr/local/bin/sandbox-firewall)
-      # pasta: no gateway-to-host mapping, no port forwarding from the namespace to the host.
-      [ "$(runtime)" = podman ] && args+=(--network "pasta:--no-map-gw,-T,none,-U,none")
       info "starting firewall sidecar $net"
-      rt "${args[@]}" "$(base_image)" serve >/dev/null
+      rt "${args[@]}" --label "claude-sandbox.netspec=$spec" "$(base_image)" serve >/dev/null
       ;;
     *)
       info "restarting firewall sidecar $net (was $state)"
@@ -372,7 +440,10 @@ cmd_verify() {
   id=$(containers "$SANDBOX_NAME" dev --filter status=running | head -n1)
   [ -n "$id" ] || die "no running dev container for '$SANDBOX_NAME'; open it first (sandbox open $SANDBOX_NAME)"
   info "running sandbox-verify in $id. This checks the container itself; also run 'sandbox-verify' in a VS Code terminal to catch editor forwarding."
-  rt exec -u node "$id" /usr/local/bin/sandbox-verify
+  # Tell verify which private addresses you allowlisted, so it doesn't report them as leaks.
+  local lan
+  lan=$(sed -e 's/#.*//' "$CFG/allowlist.txt" 2>/dev/null | tr -s ' \t\r' '\n\n\n' | grep -E '^[0-9./]+$' | tr '\n' ' ' || true)
+  rt exec -u node -e "SANDBOX_VERIFY_ALLOWED=$lan" "$id" /usr/local/bin/sandbox-verify
 }
 
 cmd_down() {
@@ -405,22 +476,30 @@ cmd_rm() {
 }
 
 cmd_list() {
-  local f n st
+  local f n st nt
   printf '%-24s %-10s %-10s %s\n' NAME DEV NET PROJECT
   for f in "$SANDBOX_CONFIGS_DIR"/*/sandbox.env; do
     [ -f "$f" ] || continue
     n=$(basename "$(dirname "$f")")
-    ( load_project "$n"
-      st=$(rt ps -a --filter "label=claude-sandbox=$n" --filter label=claude-sandbox.role=dev --format '{{.Status}}' | head -n1 | awk '{print $1}')
-      nt=$(rt inspect -f '{{.State.Status}}' "$(net_name "$n")" 2>/dev/null || echo -)
-      printf '%-24s %-10s %-10s %s\n' "$n" "${st:--}" "$nt" "$SANDBOX_PROJECT_PATH" )
+    if ! ( load_project "$n" 2>/dev/null ); then
+      printf '%-24s %-10s %-10s %s\n' "$n" - - "(invalid config; 'sandbox regen $n' shows the error)"
+      continue
+    fi
+    st=$(containers "$n" dev --format '{{.Status}}' 2>/dev/null | head -n1 | awk '{print $1}') || st="?"  # runtime unreachable
+    nt=$(rt inspect -f '{{.State.Status}}' "$(net_name "$n")" 2>/dev/null || echo -)
+    printf '%-24s %-10s %-10s %s\n' "$n" "${st:--}" "$nt" "$(load_project "$n"; echo "$SANDBOX_PROJECT_PATH")"
   done
 }
 
 cmd_build_base() {
   local extra=()
-  [ "${1:-}" = --no-cache ] && extra+=(--no-cache)
-  [ "${1:-}" = --pull ] && extra+=(--pull)
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --no-cache|--pull) extra+=("$1"); shift ;;
+      --build-arg) [ $# -ge 2 ] || die "--build-arg needs NAME=VALUE"; extra+=(--build-arg "$2"); shift 2 ;;
+      *) die "unknown option '$1' (sandbox build-base [--pull] [--no-cache] [--build-arg NAME=VALUE]...)" ;;
+    esac
+  done
   info "building $(base_image) with $(runtime)"
   rt build ${extra[@]+"${extra[@]}"} \
     --label "claude-sandbox.version=$SANDBOX_VERSION" \
@@ -445,7 +524,18 @@ cmd_doctor() {
     else echo "OK   not in the docker group"; fi
     if selinux_on; then echo "OK   SELinux enabled ($(getenforce 2>/dev/null)), mounts are relabeled"
     else echo "INFO SELinux not enabled; isolation relies on namespaces, seccomp and capabilities"; fi
-    [ -n "${WAYLAND_DISPLAY:-}" ] || warn "no Wayland session: VS Code needs DISPLAY, Dev Containers will forward X11, and the guard will refuse to start Claude"
+    if [ -n "${WAYLAND_DISPLAY:-}" ]; then echo "OK   Wayland session"
+    else warn "no Wayland session: code-sandbox refuses to start on X11 (Dev Containers would forward your X server)"; ok=0; fi
+  fi
+  # The Dev Containers extension answers registry-credential requests from any
+  # container by reading this file on the host. Inline secrets can't be blocked.
+  local dcfg="$HOME/.docker/config.json"
+  if [ -f "$dcfg" ]; then
+    if grep -Eq '"(auth|identitytoken)"[[:space:]]*:[[:space:]]*"[^"]' "$dcfg"; then
+      warn "$dcfg contains inline registry credentials. Any sandboxed container can obtain them through the Dev Containers extension. Run 'docker logout' / 'podman logout' for those registries, or keep them on another machine."; ok=0
+    elif grep -q '"credHelpers"' "$dcfg"; then
+      warn "$dcfg uses per-registry credHelpers. code-sandbox only stubs out desktop, osxkeychain, secretservice, pass, wincred, ecr-login, gcloud and acr-env; any other helper named there is reachable from sandboxed containers."; ok=0
+    else echo "OK   no inline Docker registry credentials in $dcfg"; fi
   fi
   if [ "$OS" = Darwin ] && [ "$r" = podman ]; then
     echo "INFO podman machine mounts (should be limited to your projects dir, see README):"
@@ -463,7 +553,9 @@ cmd_doctor() {
   else warn "Dev Containers extension missing in sandbox instance; run: sandbox setup"; ok=0; fi
   if [ -f "$SANDBOX_VSCODE_DATA_DIR/User/settings.json" ]; then echo "OK   sandbox VS Code settings present"
   else warn "sandbox VS Code settings missing; run: sandbox setup"; ok=0; fi
-  [ $ok = 1 ] && echo "All checks passed." || echo "Some checks need attention (see warnings above)."
+  if [ $ok = 1 ]; then echo "All checks passed."; return 0; fi
+  echo "Some checks need attention (see warnings above)."
+  return 1
 }
 
 cmd_setup() {
@@ -508,7 +600,7 @@ claude-sandbox $SANDBOX_VERSION: run Claude Code in a VS Code dev container that
 
 Machine:
   sandbox setup [--no-build]     install launchers, sandbox VS Code settings, Dev Containers ext, base image
-  sandbox build-base [--no-cache|--pull]   (re)build the base image
+  sandbox build-base [--pull] [--no-cache] [--build-arg NAME=VALUE]   (re)build the base image
   sandbox doctor                 check this machine's setup
 
 Projects (source in \$SANDBOX_PROJECTS_DIR, configs in \$SANDBOX_CONFIGS_DIR):

@@ -6,15 +6,18 @@
 # them, rebuild this image and then rebuild the project containers.
 #
 # Toolchains: Node 22 (+ corepack/yarn/pnpm), Python 3 (+ pip, venv, pipx, uv),
-# Go and Rust (Debian packages, can be turned off with build args), and common
-# build tools.
+# Go and Rust (Debian packages: Go 1.24, Rust 1.85), and common build tools.
+# Turn Go/Rust off with: sandbox build-base --build-arg INSTALL_GO=0 --build-arg INSTALL_RUST=0
+# (e.g. to install a newer Rust with rustup in a project's Containerfile.extra).
 #
 # GnuPG and sudo are not installed on purpose: the VS Code Dev Containers
 # extension forwards your host gpg-agent whenever `gpgconf` exists in the
 # container, and sudo would give the agent a way to become root.
 
+# Node 22 LTS on Debian 13. The tag floats on purpose so `sandbox build-base --pull`
+# picks up security updates. uv is pinned; bump it here when you want a newer one.
 ARG NODE_IMAGE=docker.io/library/node:22-trixie-slim
-ARG UV_IMAGE=ghcr.io/astral-sh/uv:latest
+ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.13.7
 
 FROM ${UV_IMAGE} AS uv
 
@@ -53,11 +56,11 @@ RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
  && chmod 0755 /usr/local/bin/claude \
  && npm cache clean --force
 
-COPY --chmod=0755 sandbox-guard sandbox-verify sandbox-firewall /usr/local/bin/
+COPY --chmod=0755 sandbox-guard sandbox-verify sandbox-firewall sandbox-credential-probe /usr/local/bin/
 COPY --chmod=0644 allowlist.txt /etc/sandbox/allowlist.txt
 
 RUN corepack enable \
- && mkdir -p /etc/sandbox/allowlist.d /workspace \
+ && mkdir -p /etc/sandbox/project /workspace \
       /home/node/.claude /home/node/.config/git /home/node/.cache \
  && touch /home/node/.config/git/config \
  && chown -R node:node /workspace /home/node \

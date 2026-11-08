@@ -7,8 +7,12 @@
 # Both the `claude` CLI shim and the VS Code extension (through the
 # claudeCode.claudeProcessWrapper setting) start Claude through this script.
 # If the container can reach anything that belongs to the host (forwarded SSH
-# or GPG agents, display sockets, container-engine sockets, VS Code git
-# credential helpers, capabilities, an open network), Claude is not started.
+# or GPG agents, display sockets, container-engine sockets, host credentials
+# through VS Code, capabilities, an open network), Claude is not started.
+#
+# This is a safety net that catches a misconfigured launch. It is not the
+# boundary: code that Claude writes and you later run in a VS Code terminal
+# doesn't go through it. The boundary is the container + firewall + code-sandbox.
 set -u
 
 problems=()
@@ -27,6 +31,7 @@ compgen -G '/tmp/vscode-ssh-auth-*' >/dev/null && add "VS Code forwarded the hos
 [[ -z ${WAYLAND_DISPLAY:-} ]] || add "WAYLAND_DISPLAY is set: host Wayland session forwarded"
 [[ -z ${REMOTE_CONTAINERS_DISPLAY_SOCK:-} ]] || add "REMOTE_CONTAINERS_DISPLAY_SOCK is set: host display forwarded"
 compgen -G '/tmp/.X11-unix/*' >/dev/null && add "X11 sockets present in /tmp/.X11-unix"
+compgen -G '/tmp/vscode-wayland-*' >/dev/null && add "VS Code forwarded the host Wayland socket (/tmp/vscode-wayland-*)"
 compgen -G "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/wayland-*" >/dev/null && add "Wayland socket present in XDG_RUNTIME_DIR"
 command -v gpgconf >/dev/null && add "gpgconf is installed: VS Code would forward the host gpg-agent"
 compgen -G "$HOME/.gnupg/S.gpg-agent*" >/dev/null && add "gpg-agent socket present in ~/.gnupg"
@@ -43,9 +48,14 @@ done
 if git config --get-all credential.helper 2>/dev/null | grep -Eiq 'vscode|remote-containers|/tmp/'; then
   add "a VS Code git credential helper is configured (relays to host credentials)"
 fi
+# Ask VS Code's credential relay directly, as any process here could.
+while IFS= read -r line; do [[ -n $line ]] && add "$line"; done < <(sandbox-credential-probe)
 
-# Network: the firewall sidecar must be in place
-if curl -sS -o /dev/null --max-time 4 https://example.com 2>/dev/null; then
+# Network: the firewall sidecar must be in place. Two probes, so a DNS failure
+# can't hide open egress (the firewall refuses to allowlist either of them).
+if curl -sS -o /dev/null --max-time 4 http://1.1.1.1/ 2>/dev/null; then
+  add "1.1.1.1 is reachable: the egress firewall is not active"
+elif curl -sS -o /dev/null --max-time 4 https://example.com 2>/dev/null; then
   add "example.com is reachable: the egress firewall is not active"
 fi
 

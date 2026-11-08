@@ -5,13 +5,20 @@
 #  - The Dev Containers extension always forwards the host SSH agent when
 #    SSH_AUTH_SOCK is set, and the X11 display when DISPLAY is set. Neither can
 #    be turned off in settings, so this instance starts without those variables.
+#  - The extension also puts a socket in every container that lets any process
+#    there ask the HOST to run `git credential fill/approve/reject` and Docker
+#    credential-helper lookups. No setting turns that off either. This launcher
+#    gives the instance a git environment with no credential helpers and no
+#    password prompts, and shadows the Docker credential helpers with stubs, so
+#    those requests come back empty.
 #  - A running VS Code keeps the environment it started with, and `code` just
 #    hands off to it. A different --user-data-dir gives a separate process.
 #  - It has its own settings (credential forwarding off), its own extensions,
 #    and no Settings Sync or GitHub sign-in that a container could ask to use.
 #
 # Usage: code-sandbox [any VS Code CLI arguments]
-#        code-sandbox --print-code-bin    (prints the VS Code CLI path it uses)
+#        code-sandbox --print-code-bin       print the VS Code CLI path it uses
+#        code-sandbox --test-exec CMD [ARG]  run CMD with the sanitized environment (for tests)
 set -euo pipefail
 
 CONFIG_FILE=${SANDBOX_CONFIG_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-sandbox/config.env}
@@ -19,6 +26,8 @@ CONFIG_FILE=${SANDBOX_CONFIG_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-sand
 [ -f "$CONFIG_FILE" ] && . "$CONFIG_FILE"
 : "${SANDBOX_VSCODE_DATA_DIR:=$HOME/.config/Code-sandbox}"
 : "${SANDBOX_VSCODE_EXTENSIONS_DIR:=$HOME/.vscode-sandbox/extensions}"
+
+die() { echo "code-sandbox: $*" >&2; exit 1; }
 
 extra=()
 case "$(uname -s)" in
@@ -30,28 +39,64 @@ case "$(uname -s)" in
     if [ -n "${WAYLAND_DISPLAY:-}" ]; then
       # Run natively on Wayland so DISPLAY can be dropped (otherwise X11 is forwarded).
       extra+=(--ozone-platform=wayland)
-      unset_display=1
-    else
-      echo "code-sandbox: warning: no Wayland session. VS Code needs DISPLAY, Dev Containers will forward X11," >&2
-      echo "code-sandbox: and sandbox-guard will refuse to start Claude. Use a Wayland session." >&2
-      unset_display=0
+    elif [ "${1:-}" != --print-code-bin ]; then
+      die "no Wayland session (WAYLAND_DISPLAY is unset). On X11, VS Code needs DISPLAY and Dev Containers would forward your X server into every container. Log in with a Wayland session."
     fi
     ;;
 esac
 
 if [ "${1:-}" = --print-code-bin ]; then echo "$CODE_BIN"; exit 0; fi
-[ -n "$CODE_BIN" ] && [ -x "$CODE_BIN" ] || { echo "code-sandbox: VS Code CLI not found (set CODE_BIN in $CONFIG_FILE)" >&2; exit 1; }
+
+test_exec=0
+if [ "${1:-}" = --test-exec ]; then test_exec=1; shift; [ $# -gt 0 ] || die "--test-exec needs a command"
+else
+  [ -n "$CODE_BIN" ] && [ -x "$CODE_BIN" ] || die "VS Code CLI not found (set CODE_BIN in $CONFIG_FILE)"
+fi
 
 mkdir -p "$SANDBOX_VSCODE_DATA_DIR" "$SANDBOX_VSCODE_EXTENSIONS_DIR"
 
-# Variables that would let the container reach host credentials, or that tie
-# this launch to another VS Code instance.
-drop=(SSH_AUTH_SOCK SSH_AGENT_PID GPG_AGENT_INFO GIT_ASKPASS SSH_ASKPASS
+# Variables that would let the container reach host credentials or the display,
+# or that tie this launch to another VS Code instance.
+drop=(SSH_AUTH_SOCK SSH_AGENT_PID GPG_AGENT_INFO GIT_ASKPASS SSH_ASKPASS SUDO_ASKPASS
       VSCODE_IPC_HOOK_CLI VSCODE_GIT_IPC_HANDLE VSCODE_GIT_ASKPASS_NODE VSCODE_GIT_ASKPASS_MAIN
-      VSCODE_GIT_ASKPASS_EXTRA_ARGS ELECTRON_RUN_AS_NODE DOCKER_HOST GH_TOKEN GITHUB_TOKEN)
-[ "$(uname -s)" = Darwin ] && drop+=(DISPLAY)
-[ "${unset_display:-0}" = 1 ] && drop+=(DISPLAY)
+      VSCODE_GIT_ASKPASS_EXTRA_ARGS ELECTRON_RUN_AS_NODE DOCKER_HOST GH_TOKEN GITHUB_TOKEN
+      GIT_CONFIG_PARAMETERS DISPLAY XAUTHORITY)
 for v in "${drop[@]}"; do unset "$v"; done
+# Drop any inherited GIT_CONFIG_KEY_n/VALUE_n pairs before setting our own.
+for v in $(env | sed -n -E 's/^(GIT_CONFIG_(KEY|VALUE)_[0-9]+)=.*/\1/p'); do unset "$v"; done
+
+# Git for this instance: ignore the system and global config (credential
+# helpers, askpass, includes) and reset credential.helper at the highest
+# priority, so it also clears helpers from a repository's own config.
+# With prompts off, `git credential fill` relayed from a container finds nothing.
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
+export GIT_CONFIG_COUNT=2 \
+  GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0='' \
+  GIT_CONFIG_KEY_1=core.askPass GIT_CONFIG_VALUE_1=''
+
+# Docker credential helpers: the extension runs docker-credential-<name> from
+# PATH for container requests, and on macOS falls back to `osxkeychain` even
+# without a ~/.docker/config.json. These stubs answer "not found" instead.
+# (Inline "auth" entries in ~/.docker/config.json are read directly and can't be
+# blocked here; `sandbox doctor` warns about them.)
+stubs="$SANDBOX_VSCODE_DATA_DIR/claude-sandbox-bin"
+mkdir -p "$stubs"
+for h in desktop osxkeychain secretservice pass wincred ecr-login gcloud acr-env; do
+  f="$stubs/docker-credential-$h"
+  cat >"$f" <<'EOF'
+#!/bin/sh
+# claude-sandbox stub: Docker registry credentials are not available to sandboxed VS Code.
+case "${1:-}" in
+  list) echo '{}' ;;
+  get) cat >/dev/null; echo 'credentials not found in native keychain'; exit 1 ;;
+  *) cat >/dev/null; echo 'claude-sandbox: Docker credential helpers are disabled in code-sandbox' >&2; exit 1 ;;
+esac
+EOF
+  chmod 0755 "$f"
+done
+export PATH="$stubs:$PATH"
+
+[ $test_exec = 1 ] && exec "$@"
 
 exec "$CODE_BIN" ${extra[@]+"${extra[@]}"} \
   --user-data-dir "$SANDBOX_VSCODE_DATA_DIR" \

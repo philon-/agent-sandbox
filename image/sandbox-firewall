@@ -14,11 +14,25 @@ set -euo pipefail
 READY_DIR=/run/sandbox
 READY_FILE=$READY_DIR/ready
 BASE_LIST=/etc/sandbox/allowlist.txt
-EXTRA_DIR=/etc/sandbox/allowlist.d
+# The project's config dir, mounted read-only by `sandbox net-up`.
+PROJECT_LIST=/etc/sandbox/project/allowlist.txt
+
+# Egress probes. The self-test (and sandbox-guard / sandbox-verify in the dev
+# container) require both to be blocked, so they can't be allowlisted. One needs
+# DNS, the other doesn't, so a broken resolver can't hide open egress.
+PROBE_HOST=example.com
+PROBE_IP=1.1.1.1
 
 log() { echo "[sandbox-firewall] $*" >&2; }
 
-is_ipv4() { [[ $1 =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$ ]]; }
+# A valid IPv4 address or CIDR: octets 0-255, prefix 0-32.
+is_ipv4() {
+  [[ $1 =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})(/([0-9]{1,2}))?$ ]] || return 1
+  local i
+  for i in 1 2 3 4; do (( 10#${BASH_REMATCH[$i]} <= 255 )) || return 1; done
+  [[ -z ${BASH_REMATCH[6]} ]] || (( 10#${BASH_REMATCH[6]} <= 32 )) || return 1
+}
+is_hostname() { [[ $1 =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]]; }
 
 # True if the IPv4 address/CIDR is in a private, loopback, link-local, CGNAT or other non-public range.
 is_private() {
@@ -33,7 +47,7 @@ is_private() {
 }
 
 entries() {
-  cat "$BASE_LIST" "$EXTRA_DIR"/*.txt 2>/dev/null \
+  cat "$BASE_LIST" "$PROJECT_LIST" 2>/dev/null \
     | sed -e 's/#.*//' | tr -s ' \t\r' '\n\n\n' | sed '/^$/d' | sort -u
 }
 
@@ -57,6 +71,14 @@ build_sets() {
       [[ $n -gt 0 ]] || log "WARNING: could not fetch GitHub ranges (api.github.com/meta)"
     elif is_ipv4 "$e"; then
       if is_private "$e"; then LAN+=("$e"); else ALLOW+=("$e"); fi
+    elif [[ $e == *:* ]]; then
+      log "WARNING: ignoring '$e': IPv6 and URLs are not supported (IPv6 is blocked; list host names without https:// or paths)"
+    elif [[ $e =~ ^[0-9./]+$ ]]; then
+      log "WARNING: ignoring '$e': not a valid IPv4 address or CIDR"
+    elif [[ $e == "$PROBE_HOST" ]]; then
+      log "WARNING: ignoring '$e': it is reserved as the egress probe and must stay blocked"
+    elif ! is_hostname "$e"; then
+      log "WARNING: ignoring '$e': not a valid host name"
     else
       local got=0
       while read -r ip; do
@@ -69,15 +91,40 @@ build_sets() {
     fi
   done < <(entries)
 
+  dns_servers
+}
+
+# IPv4 resolvers from resolv.conf (IPv6 ones are skipped; IPv6 is off).
+dns_servers() {
+  local ip
   while read -r ip; do
-    is_ipv4 "$ip" && DNS+=("$ip")
+    if is_ipv4 "$ip"; then DNS+=("$ip"); fi
   done < <(awk '/^nameserver/{print $2}' /etc/resolv.conf)
 }
 
 join() { local IFS=,; echo "$*"; }
 
+# Before the (slow) name resolution: allow only DNS and the GitHub API that the
+# @github entry needs, so the namespace is never open while rules are built.
+bootstrap_rules() {
+  ALLOW=() LAN=() DNS=()
+  local ip
+  dns_servers
+  load_rules
+  while read -r ip; do
+    if [[ -n $ip ]] && ! is_private "$ip"; then ALLOW+=("$ip"); fi
+  done < <(resolve4 api.github.com)
+  load_rules
+  log "bootstrap rules applied"
+}
+
 apply_rules() {
   build_sets
+  load_rules
+  log "rules applied: ${#ALLOW[@]} allowed, ${#LAN[@]} LAN, ${#DNS[@]} DNS entries"
+}
+
+load_rules() {
   local rules
   rules=$(cat <<EOF
 table inet sandbox
@@ -114,14 +161,20 @@ EOF
   [[ ${#LAN[@]} -gt 0 ]] && rules+=$'\n'"add element inet sandbox lan4 { $(join "${LAN[@]}") }"
   [[ ${#DNS[@]} -gt 0 ]] && rules+=$'\n'"add element inet sandbox dns4 { $(join "${DNS[@]}") }"
   nft -f - <<<"$rules"
-  log "rules applied: ${#ALLOW[@]} allowed, ${#LAN[@]} LAN, ${#DNS[@]} DNS entries"
 }
 
 self_test() {
-  if entries | grep -qx 'example.com'; then
-    log "example.com is allowlisted; skipping the 'must be blocked' test"
-  elif curl -sS -o /dev/null --max-time 5 https://example.com 2>/dev/null; then
-    log "FATAL: example.com is reachable, so the firewall is not working"
+  if nft get element inet sandbox allow4 "{ $PROBE_IP }" >/dev/null 2>&1 \
+     || nft get element inet sandbox lan4 "{ $PROBE_IP }" >/dev/null 2>&1; then
+    log "FATAL: $PROBE_IP is covered by an allowlist entry. It is reserved as the egress probe; remove that entry."
+    return 1
+  fi
+  if curl -sS -o /dev/null --max-time 5 "http://$PROBE_IP/" 2>/dev/null; then
+    log "FATAL: $PROBE_IP is reachable, so the firewall is not working"
+    return 1
+  fi
+  if curl -sS -o /dev/null --max-time 5 "https://$PROBE_HOST" 2>/dev/null; then
+    log "FATAL: $PROBE_HOST is reachable (another allowlisted name may share its addresses), so egress is not restricted as expected"
     return 1
   fi
   if ! curl -sS -o /dev/null --max-time 10 https://api.anthropic.com 2>/dev/null; then
@@ -132,7 +185,8 @@ self_test() {
 
 case "${1:-serve}" in
   serve)
-    sysctl -q -w net.ipv6.conf.all.disable_ipv6=1 2>/dev/null || true
+    # IPv6 is turned off by `sandbox net-up` (--sysctl); nftables blocks it as well.
+    bootstrap_rules
     apply_rules
     self_test
     mkdir -p "$READY_DIR"
@@ -143,7 +197,13 @@ case "${1:-serve}" in
     ;;
   apply)
     apply_rules
-    self_test
+    if ! self_test; then
+      # Don't leave rules in place that failed the test: block all egress but DNS.
+      ALLOW=() LAN=()
+      load_rules
+      log "all egress is now BLOCKED. Fix the allowlist, then run: sandbox firewall <name> refresh"
+      exit 1
+    fi
     ;;
   status)
     nft list table inet sandbox

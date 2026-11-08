@@ -24,6 +24,10 @@
   // Download extensions on the host and copy them in, so the container needs fewer allowlisted hosts.
   "remote.downloadExtensionsLocally": true,
 
+  // The agent can write .vscode/extensions.json in the project. Don't offer to
+  // install what it recommends: some extensions run on the host side.
+  "extensions.ignoreRecommendations": true,
+
   "security.workspace.trust.enabled": true,
   "window.title": "[SANDBOX] ${rootName}${separator}${activeEditorShort}"
 }
