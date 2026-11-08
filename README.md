@@ -41,7 +41,7 @@ The design assumes the agent may run *any* command, including malicious ones. It
 | Threat | How it's stopped |
 |---|---|
 | Read/write files outside the project | Only `~/Documents/Development/<project>` is bind-mounted, at `/workspace`. `sandbox new` refuses anything outside the projects dir, hidden folders, the configs dir and this repo. Claude's state, `gh` and caches live in named volumes, not host directories. |
-| Use your SSH keys or display | Separate VS Code instance (`code-sandbox`) started **without** `SSH_AUTH_SOCK`/`DISPLAY`, natively on Wayland. Git config copy and Wayland socket forwarding are off. No GnuPG in the image (VS Code only forwards gpg-agent when `gpgconf` exists in the container). |
+| Use your SSH keys or display | Separate VS Code instance (`code-sandbox`) started **without** `SSH_AUTH_SOCK`/`DISPLAY`: natively on Wayland on Linux; on macOS they're set to empty values, because the app otherwise gets launchd's ssh-agent. Git config copy, the git credential helper and Wayland socket forwarding are off (git config copy and the credential helper in the container's settings too). No GnuPG in the image (VS Code only forwards gpg-agent when `gpgconf` exists in the container). |
 | Get your git or registry passwords | The Dev Containers extension puts a socket in every container that lets *any* process there ask the host to run `git credential fill` and Docker credential helpers. No setting turns it off. `code-sandbox` therefore starts VS Code with a git environment that has no credential helpers and no password prompts, and with stub Docker credential helpers, so those requests come back empty. `sandbox-verify` and the guard test this by actually asking. |
 | Become root / escape | Rootless Podman, `--cap-drop=ALL`, `no-new-privileges`, seccomp, no sudo, no setuid binaries, SELinux labels on Linux. Process, memory and CPU limits. |
 | Reach the LAN or host services | The firewall runs in a **separate sidecar container** that owns the network namespace. The dev container joins it with zero capabilities, so it can't change the rules. Private, link-local and host addresses are blocked. Egress is allowlist-only. IPv6 is off. If the sidecar isn't running there is no network at all. |
@@ -119,8 +119,8 @@ failure cases). The VS Code GUI attach flow itself is not covered by the test.
 
 ### macOS
 
-> Not tested on macOS yet. The scripts are written for macOS's bash 3.2 and the
-> platform differences are handled. Run `tests/smoke.sh` (see below) and
+> Tested on an Apple silicon Mac with Podman (Docker Desktop is untested). The
+> scripts are written for macOS's bash 3.2. Run `tests/smoke.sh` (see below) and
 > `sandbox-verify`, and read their output carefully the first time.
 
 On macOS, containers run in a Linux VM. That VM is an extra boundary, but by

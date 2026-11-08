@@ -256,6 +256,11 @@ render() {
         "claudeCode.allowDangerouslySkipPermissions": true,
         "git.terminalAuthentication": false,
         "github.gitAuthentication": false,
+        // Dev Containers checks these two in the container's machine settings before
+        // code-sandbox's user settings. The user setting alone was not always applied
+        // (the git credential helper got installed once with it set to "none").
+        "dev.containers.copyGitConfig": false,
+        "dev.containers.gitCredentialHelperConfigLocation": "none",
         "terminal.integrated.defaultProfile.linux": "bash"
       }
     }
