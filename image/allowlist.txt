@@ -1,0 +1,58 @@
+# Base egress allowlist for every sandbox. Each project adds its own entries in
+# <configs-dir>/<name>/allowlist.txt.
+#
+# The firewall sidecar resolves these names to IPv4 addresses when it starts,
+# and again on `sandbox firewall <name> refresh`. It filters by IP, so a CDN
+# hostname lets through whatever else shares those CDN addresses. Read this
+# list as "block everything else, especially the LAN and the host", not as a
+# precise domain filter.
+#
+# Entry forms:
+#   example.com        domain name (A records)
+#   203.0.113.7        single public IPv4 address
+#   203.0.113.0/24     public IPv4 CIDR
+#   @github            GitHub's published web/api/git ranges (api.github.com/meta)
+# Private, link-local and CGNAT ranges are always blocked unless an entry lists
+# them as an explicit IP/CIDR in a project allowlist.
+
+# Claude Code: API, login, telemetry and error reporting
+api.anthropic.com
+claude.ai
+platform.claude.com
+console.anthropic.com
+statsig.anthropic.com
+statsig.com
+sentry.io
+
+# GitHub: git over HTTPS, gh CLI, release downloads
+@github
+objects.githubusercontent.com
+raw.githubusercontent.com
+codeload.github.com
+release-assets.githubusercontent.com
+
+# JavaScript
+registry.npmjs.org
+registry.yarnpkg.com
+repo.yarnpkg.com
+nodejs.org
+
+# Python
+pypi.org
+files.pythonhosted.org
+
+# Go
+proxy.golang.org
+sum.golang.org
+
+# Rust
+crates.io
+index.crates.io
+static.crates.io
+static.rust-lang.org
+
+# VS Code server and extensions (needed when VS Code attaches to the container)
+update.code.visualstudio.com
+vscode.download.prss.microsoft.com
+marketplace.visualstudio.com
+vscode.blob.core.windows.net

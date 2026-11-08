@@ -1,0 +1,11 @@
+# Project-specific additions to the base image. They are inserted after
+# "FROM claude-sandbox-base" (running as root) and followed by "USER node".
+#
+# This runs at build time on the host's normal network, not behind the
+# sandbox firewall. The agent can't edit this file: it lives in the configs dir.
+# After editing: sandbox regen <name>, then "Dev Containers: Rebuild Container".
+#
+# Example:
+# RUN apt-get update \
+#  && apt-get install -y --no-install-recommends postgresql-client \
+#  && rm -rf /var/lib/apt/lists/*

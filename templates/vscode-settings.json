@@ -1,0 +1,29 @@
+{
+  // claude-sandbox: user settings for the separate "code-sandbox" VS Code instance.
+  // Written by `sandbox setup`. Use this instance only for sandboxed projects.
+
+  "dev.containers.dockerPath": "__RUNTIME__",
+
+  // Don't hand host credentials to the container.
+  "dev.containers.copyGitConfig": false,
+  "dev.containers.gitCredentialHelperConfigLocation": "none",
+  "dev.containers.dockerCredentialHelper": false,
+  "dev.containers.githubCLILoginWithToken": false,
+  "dev.containers.mountWaylandSocket": false,
+  "dev.containers.defaultExtensions": [],
+  "dotfiles.repository": "",
+
+  // Don't let terminals or git in the container ask VS Code for GitHub credentials.
+  "git.terminalAuthentication": false,
+  "github.gitAuthentication": false,
+
+  // Don't open tunnels from the host into the container automatically.
+  "remote.autoForwardPorts": false,
+  "remote.restoreForwardedPorts": false,
+
+  // Download extensions on the host and copy them in, so the container needs fewer allowlisted hosts.
+  "remote.downloadExtensionsLocally": true,
+
+  "security.workspace.trust.enabled": true,
+  "window.title": "[SANDBOX] ${rootName}${separator}${activeEditorShort}"
+}

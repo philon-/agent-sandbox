@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# sandbox-guard: fail-closed launcher for Claude inside the sandbox.
+#
+# Usage: sandbox-guard [command [args...]]
+#   With no command it only runs the checks (exit 0 = OK).
+#
+# Both the `claude` CLI shim and the VS Code extension (through the
+# claudeCode.claudeProcessWrapper setting) start Claude through this script.
+# If the container can reach anything that belongs to the host (forwarded SSH
+# or GPG agents, display sockets, container-engine sockets, VS Code git
+# credential helpers, capabilities, an open network), Claude is not started.
+set -u
+
+problems=()
+add() { problems+=("$1"); }
+
+# Identity and privileges
+[[ $(id -u) -ne 0 ]] || add "running as root"
+capeff=$(awk '/^CapEff:/{print $2}' /proc/self/status)
+[[ $capeff =~ ^0+$ ]] || add "process has Linux capabilities (CapEff=$capeff)"
+[[ $(awk '/^NoNewPrivs:/{print $2}' /proc/self/status) == 1 ]] || add "no-new-privileges is not set"
+
+# Forwarded agents and sockets
+[[ -z ${SSH_AUTH_SOCK:-} ]] || add "SSH_AUTH_SOCK is set ($SSH_AUTH_SOCK): host SSH agent forwarded"
+compgen -G '/tmp/vscode-ssh-auth-*' >/dev/null && add "VS Code forwarded the host SSH agent (/tmp/vscode-ssh-auth-*)"
+[[ -z ${DISPLAY:-} ]] || add "DISPLAY is set ($DISPLAY): host X11 display forwarded"
+[[ -z ${WAYLAND_DISPLAY:-} ]] || add "WAYLAND_DISPLAY is set: host Wayland session forwarded"
+[[ -z ${REMOTE_CONTAINERS_DISPLAY_SOCK:-} ]] || add "REMOTE_CONTAINERS_DISPLAY_SOCK is set: host display forwarded"
+compgen -G '/tmp/.X11-unix/*' >/dev/null && add "X11 sockets present in /tmp/.X11-unix"
+compgen -G "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/wayland-*" >/dev/null && add "Wayland socket present in XDG_RUNTIME_DIR"
+command -v gpgconf >/dev/null && add "gpgconf is installed: VS Code would forward the host gpg-agent"
+compgen -G "$HOME/.gnupg/S.gpg-agent*" >/dev/null && add "gpg-agent socket present in ~/.gnupg"
+
+# Container-engine sockets (any of these means root on the host or the VM)
+for s in /var/run/docker.sock /run/docker.sock /run/podman/podman.sock \
+         "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/podman/podman.sock" \
+         "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/docker.sock"; do
+  [[ -S $s ]] && add "container engine socket mounted: $s"
+done
+[[ -z ${DOCKER_HOST:-} ]] || add "DOCKER_HOST is set ($DOCKER_HOST)"
+
+# Git credential helpers that relay to the host (VS Code's helper)
+if git config --get-all credential.helper 2>/dev/null | grep -Eiq 'vscode|remote-containers|/tmp/'; then
+  add "a VS Code git credential helper is configured (relays to host credentials)"
+fi
+
+# Network: the firewall sidecar must be in place
+if curl -sS -o /dev/null --max-time 4 https://example.com 2>/dev/null; then
+  add "example.com is reachable: the egress firewall is not active"
+fi
+
+if [[ ${#problems[@]} -gt 0 ]]; then
+  {
+    echo "claude-sandbox: refusing to start, because this container is not isolated from the host:"
+    for p in "${problems[@]}"; do echo "  - $p"; done
+    echo "Fix the setup (see README > Troubleshooting) and run 'sandbox-verify' to check."
+  } >&2
+  exit 78
+fi
+
+[[ $# -eq 0 ]] && { echo "sandbox-guard: OK"; exit 0; }
+
+# Remove VS Code's askpass/IPC variables so git inside Claude can't ask the
+# editor for credentials.
+unset GIT_ASKPASS SSH_ASKPASS VSCODE_GIT_ASKPASS_NODE VSCODE_GIT_ASKPASS_MAIN \
+      VSCODE_GIT_ASKPASS_EXTRA_ARGS VSCODE_GIT_IPC_HANDLE
+exec "$@"

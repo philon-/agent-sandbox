@@ -1,0 +1,549 @@
+#!/usr/bin/env bash
+# sandbox: host-side CLI for claude-sandbox.
+#
+# Runs on the HOST only. It renders per-project dev container configs into the
+# configs directory (outside every project, so the agent can't edit them),
+# manages the firewall sidecar, and launches the hardened VS Code instance.
+#
+# Must work with macOS's bash 3.2: no associative arrays, no ${x,,}, no mapfile,
+# and empty arrays are expanded as ${a[@]+"${a[@]}"}.
+set -euo pipefail
+
+# ---------------------------------------------------------------- paths/config
+
+resolve_repo() {
+  local p=${BASH_SOURCE[0]} d
+  while [ -L "$p" ]; do
+    d=$(cd -P "$(dirname "$p")" && pwd)
+    p=$(readlink "$p")
+    case $p in /*) ;; *) p=$d/$p ;; esac
+  done
+  cd -P "$(dirname "$p")/.." && pwd
+}
+SANDBOX_REPO=$(resolve_repo)
+SANDBOX_VERSION=$(git -C "$SANDBOX_REPO" describe --always --dirty 2>/dev/null || echo unknown)
+
+SANDBOX_CONFIG_FILE=${SANDBOX_CONFIG_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-sandbox/config.env}
+# shellcheck disable=SC1090
+[ -f "$SANDBOX_CONFIG_FILE" ] && . "$SANDBOX_CONFIG_FILE"
+: "${SANDBOX_PROJECTS_DIR:=$HOME/Documents/Development}"
+: "${SANDBOX_CONFIGS_DIR:=$SANDBOX_PROJECTS_DIR/devcontainers}"
+: "${SANDBOX_RUNTIME:=}"
+: "${SANDBOX_VSCODE_DATA_DIR:=$HOME/.config/Code-sandbox}"
+: "${SANDBOX_VSCODE_EXTENSIONS_DIR:=$HOME/.vscode-sandbox/extensions}"
+: "${SANDBOX_DEFAULT_CPUS:=4}"
+: "${SANDBOX_DEFAULT_MEMORY:=8g}"
+: "${SANDBOX_DEFAULT_PIDS:=4096}"
+: "${SANDBOX_DEFAULT_EXTENSIONS:=}"
+
+OS=$(uname -s)
+
+# ---------------------------------------------------------------- helpers
+
+die()  { printf 'sandbox: error: %s\n' "$*" >&2; exit 1; }
+warn() { printf 'sandbox: warning: %s\n' "$*" >&2; }
+info() { printf 'sandbox: %s\n' "$*" >&2; }
+
+runtime() {
+  if [ -z "$SANDBOX_RUNTIME" ]; then
+    if command -v podman >/dev/null 2>&1; then SANDBOX_RUNTIME=podman
+    elif command -v docker >/dev/null 2>&1; then SANDBOX_RUNTIME=docker
+    else die "neither podman nor docker found"; fi
+  fi
+  case $SANDBOX_RUNTIME in podman|docker) ;; *) die "SANDBOX_RUNTIME must be podman or docker" ;; esac
+  echo "$SANDBOX_RUNTIME"
+}
+rt() { "$(runtime)" "$@"; }
+
+base_image() {
+  if [ "$(runtime)" = podman ]; then echo localhost/claude-sandbox-base:latest
+  else echo claude-sandbox-base:latest; fi
+}
+
+# SELinux relabel suffix for bind mounts (Linux hosts with SELinux enabled).
+selinux_on() {
+  [ "$OS" = Linux ] && command -v selinuxenabled >/dev/null 2>&1 && selinuxenabled
+}
+
+abspath() { (cd "$1" 2>/dev/null && pwd -P) || return 1; }
+
+# is_within CHILD PARENT: true if CHILD is PARENT or below it.
+is_within() { case "$1/" in "$2"/*) return 0 ;; *) return 1 ;; esac; }
+
+json_str() {
+  local s=$1
+  s=${s//\\/\\\\}
+  s=${s//\"/\\\"}
+  printf '"%s"' "$s"
+}
+
+valid_name() {
+  [[ $1 =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || die "invalid name '$1' (lowercase letters, digits and '-', max 40 chars)"
+}
+
+cfg_dir() { echo "$SANDBOX_CONFIGS_DIR/$1"; }
+
+load_project() {
+  valid_name "$1"
+  local c; c=$(cfg_dir "$1")
+  [ -f "$c/sandbox.env" ] || die "no sandbox named '$1' (expected $c/sandbox.env). Create it with: sandbox new $1"
+  # shellcheck disable=SC1091
+  . "$c/sandbox.env"
+  [ "${SANDBOX_NAME:-}" = "$1" ] || die "$c/sandbox.env has SANDBOX_NAME='${SANDBOX_NAME:-}', expected '$1'"
+  : "${SANDBOX_CPUS:=$SANDBOX_DEFAULT_CPUS}" "${SANDBOX_MEMORY:=$SANDBOX_DEFAULT_MEMORY}" \
+    "${SANDBOX_PIDS:=$SANDBOX_DEFAULT_PIDS}" "${SANDBOX_EXTENSIONS:=}" \
+    "${SANDBOX_GIT_NAME:=}" "${SANDBOX_GIT_EMAIL:=}"
+  CFG=$c
+}
+
+# Refuse project paths that would expose the sandbox machinery or too much of
+# the disk to the agent.
+check_project_path() {
+  local p=$1 configs repo
+  case $p in *[\",\\]*|*$'\n'*) die "project path must not contain quotes, commas, backslashes or newlines: $p" ;; esac
+  configs=$(abspath "$SANDBOX_CONFIGS_DIR" || echo "$SANDBOX_CONFIGS_DIR")
+  repo=$SANDBOX_REPO
+  [ "$p" != / ] || die "refusing to sandbox /"
+  [ "$p" != "$(abspath "$HOME")" ] || die "refusing to sandbox your home directory"
+  [ "$p" != "$(abspath "$SANDBOX_PROJECTS_DIR" || echo -)" ] || die "refusing to sandbox the whole projects dir ($p); pick one project"
+  is_within "$configs" "$p" && die "$p contains the configs dir ($configs); the agent could rewrite its own sandbox config"
+  is_within "$repo" "$p" && die "$p contains the claude-sandbox repo ($repo); the agent could rewrite the sandbox tooling"
+  is_within "$p" "$configs" && die "$p is inside the configs dir"
+  is_within "$p" "$repo" && die "$p is inside the claude-sandbox repo"
+  is_within "$(abspath "$HOME")" "$p" && die "$p contains your home directory"
+  return 0
+}
+
+# Containers belonging to a sandbox: role=dev (the editor container) or role=net (firewall sidecar).
+containers() { # name role [extra ps args]
+  local name=$1 role=$2; shift 2
+  rt ps -a -q --filter "label=claude-sandbox=$name" --filter "label=claude-sandbox.role=$role" "$@"
+}
+net_name() { echo "sandbox-$1-net"; }
+
+# ---------------------------------------------------------------- render
+
+render() {
+  load_project "$1"
+  check_project_path "$SANDBOX_PROJECT_PATH"
+  [ -d "$SANDBOX_PROJECT_PATH" ] || warn "project path does not exist (yet): $SANDBOX_PROJECT_PATH"
+
+  local rtname z="" dc="$CFG/.devcontainer" ext e first=1
+  rtname=$(runtime)
+  selinux_on && z=",z"
+  mkdir -p "$dc"
+
+  # Containerfile: base image plus the project's Containerfile.extra.
+  {
+    echo "# GENERATED by claude-sandbox $SANDBOX_VERSION. Do not edit: change ../Containerfile.extra and run 'sandbox regen $SANDBOX_NAME'."
+    echo "FROM $(base_image)"
+    echo "USER root"
+    echo "# ---- begin Containerfile.extra ----"
+    [ -f "$CFG/Containerfile.extra" ] && cat "$CFG/Containerfile.extra"
+    echo
+    echo "# ---- end Containerfile.extra ----"
+    echo "USER node"
+    echo "WORKDIR /workspace"
+  } >"$dc/Containerfile"
+
+  ext='"anthropic.claude-code"'
+  for e in $SANDBOX_EXTENSIONS; do
+    [[ $e =~ ^[A-Za-z0-9][A-Za-z0-9-]*\.[A-Za-z0-9][A-Za-z0-9.-]*$ ]] || die "bad extension id '$e' in sandbox.env"
+    ext="$ext, $(json_str "$e")"
+  done
+
+  local userns_arg=""
+  [ "$rtname" = podman ] && userns_arg='
+    "--userns=keep-id:uid=1000,gid=1000",'
+
+  cat >"$dc/devcontainer.json" <<EOF
+// GENERATED by claude-sandbox $SANDBOX_VERSION. Do not edit by hand.
+// Change ../sandbox.env, ../allowlist.txt or ../Containerfile.extra and run:
+//   sandbox regen $SANDBOX_NAME
+{
+  "name": $(json_str "sandbox-$SANDBOX_NAME"),
+  "build": { "dockerfile": "Containerfile" },
+
+  // Runs on the HOST before the container starts: starts the firewall sidecar
+  // whose network namespace the dev container joins.
+  "initializeCommand": [$(json_str "$SANDBOX_REPO/bin/sandbox"), "net-up", $(json_str "$SANDBOX_NAME")],
+
+  // The only host directory the agent can see.
+  "workspaceMount": $(json_str "type=bind,source=$SANDBOX_PROJECT_PATH,target=/workspace$z"),
+  "workspaceFolder": "/workspace",
+
+  "containerUser": "node",
+  "remoteUser": "node",
+  "updateRemoteUserUID": false,
+
+  "runArgs": [$userns_arg
+    $(json_str "--network=container:$(net_name "$SANDBOX_NAME")"),
+    "--cap-drop=ALL",
+    "--security-opt=no-new-privileges",
+    $(json_str "--pids-limit=$SANDBOX_PIDS"),
+    $(json_str "--memory=$SANDBOX_MEMORY"),
+    $(json_str "--cpus=$SANDBOX_CPUS"),
+    $(json_str "--label=claude-sandbox=$SANDBOX_NAME"),
+    "--label=claude-sandbox.role=dev"
+  ],
+
+  // Persistent state that survives rebuilds. These are named volumes, not host directories.
+  "mounts": [
+    $(json_str "type=volume,source=sandbox-$SANDBOX_NAME-claude,target=/home/node/.claude"),
+    $(json_str "type=volume,source=sandbox-$SANDBOX_NAME-config,target=/home/node/.config"),
+    $(json_str "type=volume,source=sandbox-$SANDBOX_NAME-cache,target=/home/node/.cache")
+  ],
+
+  "containerEnv": {
+    "SANDBOX_NAME": $(json_str "$SANDBOX_NAME"),
+    "SANDBOX_PROJECT_PATH": $(json_str "$SANDBOX_PROJECT_PATH"),
+    "CLAUDE_CONFIG_DIR": "/home/node/.claude",
+    "GIT_AUTHOR_NAME": $(json_str "$SANDBOX_GIT_NAME"),
+    "GIT_AUTHOR_EMAIL": $(json_str "$SANDBOX_GIT_EMAIL"),
+    "GIT_COMMITTER_NAME": $(json_str "$SANDBOX_GIT_NAME"),
+    "GIT_COMMITTER_EMAIL": $(json_str "$SANDBOX_GIT_EMAIL")
+  },
+
+  "customizations": {
+    "vscode": {
+      "extensions": [$ext],
+      "settings": {
+        // Claude starts only through the guard, which refuses to run if host credentials leaked in.
+        "claudeCode.claudeProcessWrapper": "/usr/local/bin/sandbox-guard",
+        "claudeCode.allowDangerouslySkipPermissions": true,
+        "git.terminalAuthentication": false,
+        "github.gitAuthentication": false,
+        "terminal.integrated.defaultProfile.linux": "bash"
+      }
+    }
+  }
+}
+EOF
+  info "rendered $dc ($rtname$( [ -n "$z" ] && echo ', SELinux relabel'))"
+}
+
+# ---------------------------------------------------------------- commands
+
+cmd_new() {
+  local name=${1:-}; [ -n "$name" ] || die "usage: sandbox new <name> [--path DIR] [--cpus N] [--memory SIZE] [--extensions 'id id']"
+  shift; valid_name "$name"
+  local path="$SANDBOX_PROJECTS_DIR/$name" cpus=$SANDBOX_DEFAULT_CPUS mem=$SANDBOX_DEFAULT_MEMORY
+  local exts=$SANDBOX_DEFAULT_EXTENSIONS
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --path) path=${2:?}; shift 2 ;;
+      --cpus) cpus=${2:?}; shift 2 ;;
+      --memory) mem=${2:?}; shift 2 ;;
+      --extensions) exts=${2?}; shift 2 ;;
+      *) die "unknown option $1" ;;
+    esac
+  done
+  [ -d "$path" ] || die "project directory not found: $path (create or clone it first, or pass --path)"
+  path=$(abspath "$path")
+  check_project_path "$path"
+  [[ $cpus =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "--cpus must be a number"
+  [[ $mem =~ ^[0-9]+[kmgKMG]?$ ]] || die "--memory must look like 8g"
+
+  local c; c=$(cfg_dir "$name")
+  [ ! -e "$c/sandbox.env" ] || die "$c already exists; edit $c/sandbox.env and run 'sandbox regen $name'"
+  mkdir -p "$c"
+  {
+    echo "# claude-sandbox project settings. After editing, run: sandbox regen $name"
+    printf 'SANDBOX_NAME=%q\n' "$name"
+    printf 'SANDBOX_PROJECT_PATH=%q\n' "$path"
+    printf 'SANDBOX_CPUS=%q\n' "$cpus"
+    printf 'SANDBOX_MEMORY=%q\n' "$mem"
+    printf 'SANDBOX_PIDS=%q\n' "$SANDBOX_DEFAULT_PIDS"
+    echo "# Extra VS Code extensions installed in the container (space separated; Claude is always included)."
+    printf 'SANDBOX_EXTENSIONS=%q\n' "$exts"
+    echo "# Identity for commits made inside the container (no host .gitconfig is copied in)."
+    printf 'SANDBOX_GIT_NAME=%q\n' "$(git config --global user.name 2>/dev/null || true)"
+    printf 'SANDBOX_GIT_EMAIL=%q\n' "$(git config --global user.email 2>/dev/null || true)"
+  } >"$c/sandbox.env"
+  cp "$SANDBOX_REPO/templates/allowlist.txt" "$c/allowlist.txt"
+  cp "$SANDBOX_REPO/templates/Containerfile.extra" "$c/Containerfile.extra"
+  render "$name"
+  cat >&2 <<EOF
+
+Created sandbox '$name'
+  project : $path   (mounted at /workspace)
+  config  : $c
+Next:
+  sandbox open $name        # opens it in the hardened VS Code instance, inside the container
+Inside the container, once:
+  claude /login   (or log in from the Claude panel)
+  gh auth login   (fine-grained PAT, see README)
+  sandbox-verify
+EOF
+}
+
+cmd_regen() {
+  local n
+  if [ "${1:-}" = --all ]; then
+    for n in "$SANDBOX_CONFIGS_DIR"/*/sandbox.env; do
+      [ -f "$n" ] || continue
+      n=$(basename "$(dirname "$n")")
+      render "$n"
+    done
+  else
+    [ -n "${1:-}" ] || die "usage: sandbox regen <name>|--all"
+    render "$1"
+  fi
+  info "rebuild open containers to apply: VS Code > 'Dev Containers: Rebuild Container'"
+}
+
+cmd_net_up() {
+  load_project "${1:?usage: sandbox net-up <name>}"
+  local net state z="" restarted=0 i
+  net=$(net_name "$SANDBOX_NAME")
+  selinux_on && z=",z"
+  [ -f "$CFG/allowlist.txt" ] || : >"$CFG/allowlist.txt"
+  rt image inspect "$(base_image)" >/dev/null 2>&1 \
+    || die "base image $(base_image) not found; run: sandbox build-base"
+
+  state=$(rt inspect -f '{{.State.Status}}' "$net" 2>/dev/null || echo missing)
+  case $state in
+    running) ;;
+    missing)
+      local args
+      args=(run -d --name "$net"
+        --label "claude-sandbox=$SANDBOX_NAME" --label claude-sandbox.role=net
+        --user 0 --cap-drop=ALL --cap-add=NET_ADMIN
+        --security-opt=no-new-privileges --read-only --tmpfs /run --tmpfs /tmp
+        --pids-limit=64 --memory=128m
+        -v "$CFG/allowlist.txt:/etc/sandbox/allowlist.d/project.txt:ro$z"
+        --entrypoint /usr/local/bin/sandbox-firewall)
+      # pasta: no gateway-to-host mapping, no port forwarding from the namespace to the host.
+      [ "$(runtime)" = podman ] && args+=(--network "pasta:--no-map-gw,-T,none,-U,none")
+      info "starting firewall sidecar $net"
+      rt "${args[@]}" "$(base_image)" serve >/dev/null
+      ;;
+    *)
+      info "restarting firewall sidecar $net (was $state)"
+      rt start "$net" >/dev/null
+      restarted=1
+      ;;
+  esac
+
+  for i in $(seq 1 60); do
+    if rt exec "$net" test -f /run/sandbox/ready 2>/dev/null; then break; fi
+    state=$(rt inspect -f '{{.State.Status}}' "$net" 2>/dev/null || echo missing)
+    if [ "$state" != running ]; then
+      rt logs "$net" >&2 2>&1 || true
+      die "firewall sidecar $net failed to start; refusing to start the dev container"
+    fi
+    sleep 1
+  done
+  rt exec "$net" test -f /run/sandbox/ready 2>/dev/null || die "firewall sidecar $net did not become ready"
+
+  # A dev container that was still attached to the previous namespace has no network now; restart it.
+  if [ $restarted = 1 ]; then
+    for i in $(containers "$SANDBOX_NAME" dev --filter status=running); do
+      info "restarting dev container $i to join the new network namespace"
+      rt restart "$i" >/dev/null
+    done
+  fi
+  info "firewall ready for '$SANDBOX_NAME'"
+}
+
+cmd_firewall() {
+  local name=${1:-} action=${2:-status}
+  [ -n "$name" ] || die "usage: sandbox firewall <name> refresh|status|logs"
+  load_project "$name"
+  local net; net=$(net_name "$name")
+  case $action in
+    refresh) rt exec "$net" /usr/local/bin/sandbox-firewall apply ;;
+    status)  rt exec "$net" /usr/local/bin/sandbox-firewall status ;;
+    logs)    rt logs "$net" ;;
+    *) die "unknown firewall action '$action' (refresh|status|logs)" ;;
+  esac
+}
+
+cmd_open() {
+  load_project "${1:?usage: sandbox open <name>}"
+  local hex
+  hex=$(printf '%s' "$CFG" | od -An -tx1 | tr -d ' \n')
+  exec "$SANDBOX_REPO/bin/code-sandbox" --folder-uri "vscode-remote://dev-container+$hex/workspace"
+}
+
+cmd_verify() {
+  load_project "${1:?usage: sandbox verify <name>}"
+  local id
+  id=$(containers "$SANDBOX_NAME" dev --filter status=running | head -n1)
+  [ -n "$id" ] || die "no running dev container for '$SANDBOX_NAME'; open it first (sandbox open $SANDBOX_NAME)"
+  info "running sandbox-verify in $id. This checks the container itself; also run 'sandbox-verify' in a VS Code terminal to catch editor forwarding."
+  rt exec -u node "$id" /usr/local/bin/sandbox-verify
+}
+
+cmd_down() {
+  load_project "${1:?usage: sandbox down <name>}"
+  local ids
+  ids=$(containers "$SANDBOX_NAME" dev --filter status=running)
+  [ -z "$ids" ] || rt stop $ids >/dev/null
+  ids=$(containers "$SANDBOX_NAME" net --filter status=running)
+  [ -z "$ids" ] || rt stop -t 2 $ids >/dev/null
+  info "stopped '$SANDBOX_NAME'"
+}
+
+cmd_rm() {
+  local name=${1:-} vols=0
+  [ -n "$name" ] || die "usage: sandbox rm <name> [--volumes]"
+  [ "${2:-}" = --volumes ] && vols=1
+  load_project "$name"
+  local ids
+  ids=$(containers "$name" dev)
+  [ -z "$ids" ] || rt rm -f $ids >/dev/null
+  ids=$(containers "$name" net)
+  [ -z "$ids" ] || rt rm -f $ids >/dev/null
+  if [ $vols = 1 ]; then
+    rt volume rm -f "sandbox-$name-claude" "sandbox-$name-config" "sandbox-$name-cache" >/dev/null 2>&1 || true
+    info "removed containers and volumes (Claude login, gh token, caches) for '$name'"
+  else
+    info "removed containers for '$name' (volumes kept; add --volumes to delete them)"
+  fi
+  info "the config dir $CFG and the project source were not touched"
+}
+
+cmd_list() {
+  local f n st
+  printf '%-24s %-10s %-10s %s\n' NAME DEV NET PROJECT
+  for f in "$SANDBOX_CONFIGS_DIR"/*/sandbox.env; do
+    [ -f "$f" ] || continue
+    n=$(basename "$(dirname "$f")")
+    ( load_project "$n"
+      st=$(rt ps -a --filter "label=claude-sandbox=$n" --filter label=claude-sandbox.role=dev --format '{{.Status}}' | head -n1 | awk '{print $1}')
+      nt=$(rt inspect -f '{{.State.Status}}' "$(net_name "$n")" 2>/dev/null || echo -)
+      printf '%-24s %-10s %-10s %s\n' "$n" "${st:--}" "$nt" "$SANDBOX_PROJECT_PATH" )
+  done
+}
+
+cmd_build_base() {
+  local extra=()
+  [ "${1:-}" = --no-cache ] && extra+=(--no-cache)
+  [ "${1:-}" = --pull ] && extra+=(--pull)
+  info "building $(base_image) with $(runtime)"
+  rt build ${extra[@]+"${extra[@]}"} \
+    --label "claude-sandbox.version=$SANDBOX_VERSION" \
+    -t "$(base_image)" -f "$SANDBOX_REPO/image/Containerfile" "$SANDBOX_REPO/image"
+}
+
+cmd_doctor() {
+  local r ok=1
+  r=$(runtime)
+  echo "claude-sandbox $SANDBOX_VERSION  ($SANDBOX_REPO)"
+  echo "OS: $OS   runtime: $r $("$r" --version 2>/dev/null | head -n1)"
+  echo "projects: $SANDBOX_PROJECTS_DIR"
+  echo "configs : $SANDBOX_CONFIGS_DIR"
+
+  if [ "$r" = podman ]; then
+    if [ "$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null)" = true ]; then echo "OK   podman is rootless"
+    else warn "podman is not rootless; a container escape would be root"; ok=0; fi
+  fi
+  if [ "$OS" = Linux ]; then
+    if id -nG | tr ' ' '\n' | grep -qx docker; then
+      warn "you are in the 'docker' group: any process you run (including Claude on the host) can become root. Consider: sudo gpasswd -d $(id -un) docker"; ok=0
+    else echo "OK   not in the docker group"; fi
+    if selinux_on; then echo "OK   SELinux enabled ($(getenforce 2>/dev/null)), mounts are relabeled"
+    else echo "INFO SELinux not enabled; isolation relies on namespaces, seccomp and capabilities"; fi
+    [ -n "${WAYLAND_DISPLAY:-}" ] || warn "no Wayland session: VS Code needs DISPLAY, Dev Containers will forward X11, and the guard will refuse to start Claude"
+  fi
+  if [ "$OS" = Darwin ] && [ "$r" = podman ]; then
+    echo "INFO podman machine mounts (should be limited to your projects dir, see README):"
+    podman machine inspect --format '{{range .Mounts}}       {{.Source}} -> {{.Target}}{{"\n"}}{{end}}' 2>/dev/null || true
+  fi
+  if [ "$OS" = Darwin ] && [ "$r" = docker ]; then
+    echo "INFO Docker Desktop: limit Settings > Resources > File sharing to $SANDBOX_PROJECTS_DIR (see README)"
+  fi
+  if rt image inspect "$(base_image)" >/dev/null 2>&1; then echo "OK   base image $(base_image) exists"
+  else warn "base image missing; run: sandbox build-base"; ok=0; fi
+  if [ -x "$("$SANDBOX_REPO/bin/code-sandbox" --print-code-bin 2>/dev/null || echo /nonexistent)" ]; then echo "OK   VS Code CLI found"
+  else warn "VS Code CLI not found; set CODE_BIN in $SANDBOX_CONFIG_FILE"; ok=0; fi
+  if ls -d "$SANDBOX_VSCODE_EXTENSIONS_DIR"/ms-vscode-remote.remote-containers-* >/dev/null 2>&1; then
+    echo "OK   Dev Containers extension installed in the sandbox VS Code instance"
+  else warn "Dev Containers extension missing in sandbox instance; run: sandbox setup"; ok=0; fi
+  if [ -f "$SANDBOX_VSCODE_DATA_DIR/User/settings.json" ]; then echo "OK   sandbox VS Code settings present"
+  else warn "sandbox VS Code settings missing; run: sandbox setup"; ok=0; fi
+  [ $ok = 1 ] && echo "All checks passed." || echo "Some checks need attention (see warnings above)."
+}
+
+cmd_setup() {
+  local build=1 bindir="$HOME/.local/bin" r settings rendered
+  [ "${1:-}" = --no-build ] && build=0
+  r=$(runtime)
+
+  mkdir -p "$bindir" "$SANDBOX_CONFIGS_DIR" "$(dirname "$SANDBOX_CONFIG_FILE")"
+  ln -sfn "$SANDBOX_REPO/bin/sandbox" "$bindir/sandbox"
+  ln -sfn "$SANDBOX_REPO/bin/code-sandbox" "$bindir/code-sandbox"
+  info "linked sandbox and code-sandbox into $bindir"
+  case ":$PATH:" in *":$bindir:"*) ;; *) warn "$bindir is not on your PATH; add it in your shell profile" ;; esac
+
+  if [ ! -f "$SANDBOX_CONFIG_FILE" ]; then
+    sed -e "s|__RUNTIME__|$r|" "$SANDBOX_REPO/templates/config.env" >"$SANDBOX_CONFIG_FILE"
+    info "wrote machine config $SANDBOX_CONFIG_FILE"
+  fi
+
+  settings="$SANDBOX_VSCODE_DATA_DIR/User/settings.json"
+  rendered=$(sed -e "s|__RUNTIME__|$r|" "$SANDBOX_REPO/templates/vscode-settings.json")
+  mkdir -p "$(dirname "$settings")"
+  if [ ! -f "$settings" ]; then
+    printf '%s\n' "$rendered" >"$settings"
+    info "wrote sandbox VS Code settings $settings"
+  elif [ "$(cat "$settings")" != "$rendered" ]; then
+    printf '%s\n' "$rendered" >"$settings.claude-sandbox-new"
+    warn "$settings differs from the template; review and merge $settings.claude-sandbox-new"
+  fi
+
+  info "installing the Dev Containers extension into the sandbox VS Code instance"
+  "$SANDBOX_REPO/bin/code-sandbox" --install-extension ms-vscode-remote.remote-containers --force >/dev/null \
+    || warn "could not install ms-vscode-remote.remote-containers; install it from the sandbox VS Code window"
+
+  [ $build = 1 ] && cmd_build_base
+  echo
+  cmd_doctor
+}
+
+usage() {
+  cat <<EOF
+claude-sandbox $SANDBOX_VERSION: run Claude Code in a VS Code dev container that can't reach the host.
+
+Machine:
+  sandbox setup [--no-build]     install launchers, sandbox VS Code settings, Dev Containers ext, base image
+  sandbox build-base [--no-cache|--pull]   (re)build the base image
+  sandbox doctor                 check this machine's setup
+
+Projects (source in \$SANDBOX_PROJECTS_DIR, configs in \$SANDBOX_CONFIGS_DIR):
+  sandbox new <name> [--path DIR] [--cpus N] [--memory 8g] [--extensions 'pub.ext ...']
+  sandbox open <name>            open the project inside its container (hardened VS Code)
+  sandbox verify <name>          run the isolation checks in the running container
+  sandbox regen <name>|--all     re-render configs after editing sandbox.env or updating this repo
+  sandbox firewall <name> refresh|status|logs
+  sandbox list
+  sandbox down <name>            stop the containers
+  sandbox rm <name> [--volumes]  remove the containers (and the login/token/cache volumes)
+
+Internal:
+  sandbox net-up <name>          start the firewall sidecar (run by VS Code via initializeCommand)
+EOF
+}
+
+main() {
+  local cmd=${1:-help}; [ $# -gt 0 ] && shift
+  case $cmd in
+    setup) cmd_setup "$@" ;;
+    build-base) cmd_build_base "$@" ;;
+    doctor) cmd_doctor ;;
+    new) cmd_new "$@" ;;
+    regen) cmd_regen "$@" ;;
+    open) cmd_open "$@" ;;
+    verify) cmd_verify "$@" ;;
+    firewall) cmd_firewall "$@" ;;
+    list|ls) cmd_list ;;
+    down|stop) cmd_down "$@" ;;
+    rm) cmd_rm "$@" ;;
+    net-up) cmd_net_up "$@" ;;
+    help|-h|--help) usage ;;
+    *) usage >&2; exit 2 ;;
+  esac
+}
+
+main "$@"

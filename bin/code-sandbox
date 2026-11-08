@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# code-sandbox: a separate, hardened VS Code instance just for sandboxed projects.
+#
+# Why a separate instance:
+#  - The Dev Containers extension always forwards the host SSH agent when
+#    SSH_AUTH_SOCK is set, and the X11 display when DISPLAY is set. Neither can
+#    be turned off in settings, so this instance starts without those variables.
+#  - A running VS Code keeps the environment it started with, and `code` just
+#    hands off to it. A different --user-data-dir gives a separate process.
+#  - It has its own settings (credential forwarding off), its own extensions,
+#    and no Settings Sync or GitHub sign-in that a container could ask to use.
+#
+# Usage: code-sandbox [any VS Code CLI arguments]
+#        code-sandbox --print-code-bin    (prints the VS Code CLI path it uses)
+set -euo pipefail
+
+CONFIG_FILE=${SANDBOX_CONFIG_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-sandbox/config.env}
+# shellcheck disable=SC1090
+[ -f "$CONFIG_FILE" ] && . "$CONFIG_FILE"
+: "${SANDBOX_VSCODE_DATA_DIR:=$HOME/.config/Code-sandbox}"
+: "${SANDBOX_VSCODE_EXTENSIONS_DIR:=$HOME/.vscode-sandbox/extensions}"
+
+extra=()
+case "$(uname -s)" in
+  Darwin)
+    : "${CODE_BIN:=/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code}"
+    ;;
+  *)
+    : "${CODE_BIN:=$(command -v code || true)}"
+    if [ -n "${WAYLAND_DISPLAY:-}" ]; then
+      # Run natively on Wayland so DISPLAY can be dropped (otherwise X11 is forwarded).
+      extra+=(--ozone-platform=wayland)
+      unset_display=1
+    else
+      echo "code-sandbox: warning: no Wayland session. VS Code needs DISPLAY, Dev Containers will forward X11," >&2
+      echo "code-sandbox: and sandbox-guard will refuse to start Claude. Use a Wayland session." >&2
+      unset_display=0
+    fi
+    ;;
+esac
+
+if [ "${1:-}" = --print-code-bin ]; then echo "$CODE_BIN"; exit 0; fi
+[ -n "$CODE_BIN" ] && [ -x "$CODE_BIN" ] || { echo "code-sandbox: VS Code CLI not found (set CODE_BIN in $CONFIG_FILE)" >&2; exit 1; }
+
+mkdir -p "$SANDBOX_VSCODE_DATA_DIR" "$SANDBOX_VSCODE_EXTENSIONS_DIR"
+
+# Variables that would let the container reach host credentials, or that tie
+# this launch to another VS Code instance.
+drop=(SSH_AUTH_SOCK SSH_AGENT_PID GPG_AGENT_INFO GIT_ASKPASS SSH_ASKPASS
+      VSCODE_IPC_HOOK_CLI VSCODE_GIT_IPC_HANDLE VSCODE_GIT_ASKPASS_NODE VSCODE_GIT_ASKPASS_MAIN
+      VSCODE_GIT_ASKPASS_EXTRA_ARGS ELECTRON_RUN_AS_NODE DOCKER_HOST GH_TOKEN GITHUB_TOKEN)
+[ "$(uname -s)" = Darwin ] && drop+=(DISPLAY)
+[ "${unset_display:-0}" = 1 ] && drop+=(DISPLAY)
+for v in "${drop[@]}"; do unset "$v"; done
+
+exec "$CODE_BIN" ${extra[@]+"${extra[@]}"} \
+  --user-data-dir "$SANDBOX_VSCODE_DATA_DIR" \
+  --extensions-dir "$SANDBOX_VSCODE_EXTENSIONS_DIR" \
+  "$@"

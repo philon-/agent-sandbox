@@ -1,0 +1,86 @@
+# claude-sandbox base image.
+#
+# Built on the host with `sandbox build-base`. Every project sandbox starts
+# FROM this image, and the network sidecar runs it too. The scripts that matter
+# for security (firewall, launch guard, verify) live here, so after you change
+# them, rebuild this image and then rebuild the project containers.
+#
+# Toolchains: Node 22 (+ corepack/yarn/pnpm), Python 3 (+ pip, venv, pipx, uv),
+# Go and Rust (Debian packages, can be turned off with build args), and common
+# build tools.
+#
+# GnuPG and sudo are not installed on purpose: the VS Code Dev Containers
+# extension forwards your host gpg-agent whenever `gpgconf` exists in the
+# container, and sudo would give the agent a way to become root.
+
+ARG NODE_IMAGE=docker.io/library/node:22-trixie-slim
+ARG UV_IMAGE=ghcr.io/astral-sh/uv:latest
+
+FROM ${UV_IMAGE} AS uv
+
+FROM ${NODE_IMAGE}
+
+ARG INSTALL_GO=1
+ARG INSTALL_RUST=1
+ARG CLAUDE_CODE_VERSION=latest
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      ca-certificates curl wget git gh jq ripgrep fd-find less procps psmisc \
+      nano vim-tiny unzip zip xz-utils file tree sqlite3 bash-completion \
+      build-essential pkg-config \
+      python3 python3-pip python3-venv python3-dev pipx \
+      nftables iproute2 bind9-dnsutils netcat-openbsd \
+ && if [ "$INSTALL_GO" = 1 ]; then apt-get install -y --no-install-recommends golang-go; fi \
+ && if [ "$INSTALL_RUST" = 1 ]; then apt-get install -y --no-install-recommends rustc cargo; fi \
+ && ln -s /usr/bin/fdfind /usr/local/bin/fd \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY --from=uv /uv /uvx /usr/local/bin/
+
+# Claude Code CLI for terminal use. (The VS Code extension uses its own bundled
+# binary, launched through sandbox-guard by the claudeCode.claudeProcessWrapper
+# setting.) The real binary is moved off PATH, and `claude` becomes a shim that
+# always goes through the guard.
+RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
+ && real="$(readlink -f /usr/local/bin/claude)" \
+ && mkdir -p /usr/local/libexec \
+ && ln -sf "$real" /usr/local/libexec/claude-real \
+ && rm /usr/local/bin/claude \
+ && printf '#!/bin/sh\nexec /usr/local/bin/sandbox-guard /usr/local/libexec/claude-real "$@"\n' > /usr/local/bin/claude \
+ && chmod 0755 /usr/local/bin/claude \
+ && npm cache clean --force
+
+COPY --chmod=0755 sandbox-guard sandbox-verify sandbox-firewall /usr/local/bin/
+COPY --chmod=0644 allowlist.txt /etc/sandbox/allowlist.txt
+
+RUN corepack enable \
+ && mkdir -p /etc/sandbox/allowlist.d /workspace \
+      /home/node/.claude /home/node/.config/git /home/node/.cache \
+ && touch /home/node/.config/git/config \
+ && chown -R node:node /workspace /home/node \
+ && git config --system init.defaultBranch main \
+ && git config --system safe.directory '*' \
+ # Remove setuid/setgid bits. no-new-privileges already makes them inert; this is a second layer.
+ && find / -xdev -perm /6000 -type f -exec chmod a-s {} + \
+ # Fail the build if anything brought in a way to forward host GPG or become root.
+ # (`su` is part of Debian's essential util-linux; with the setuid bit stripped it can't do anything.)
+ && if command -v gpgconf || command -v gpg-agent || command -v sudo; then \
+      echo "base image must not contain gpgconf/gpg-agent/sudo" >&2; exit 1; fi \
+ && if [ -n "$(find / -xdev -perm /6000 -type f -print -quit)" ]; then \
+      echo "setuid/setgid binaries left in image" >&2; exit 1; fi
+
+ENV CLAUDE_CONFIG_DIR=/home/node/.claude \
+    DISABLE_AUTOUPDATER=1 \
+    COREPACK_ENABLE_DOWNLOAD_PROMPT=0 \
+    GIT_CONFIG_GLOBAL=/home/node/.config/git/config \
+    SHELL=/bin/bash
+
+LABEL org.opencontainers.image.title="claude-sandbox-base" \
+      org.opencontainers.image.description="Polyglot dev image for sandboxed Claude Code sessions"
+
+USER node
+WORKDIR /workspace
+CMD ["sleep", "infinity"]

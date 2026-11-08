@@ -1,0 +1,10 @@
+# Extra outbound destinations for this sandbox, one per line. They are added to
+# the base list in claude-sandbox/image/allowlist.txt (Claude, GitHub, npm/yarn,
+# PyPI, Go, crates, VS Code).
+#
+# After editing, apply without restarting:  sandbox firewall <name> refresh
+#
+#   api.example.com      domain (resolved to IPv4 addresses on start/refresh)
+#   203.0.113.10         public IP
+#   192.168.1.50         a LAN device. Private ranges are blocked unless listed
+#   192.168.1.0/24         explicitly as an IP or CIDR here. Give the narrowest range.

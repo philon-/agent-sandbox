@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# sandbox-verify: check that this dev container is isolated from the host.
+#
+# Run it in a VS Code terminal inside the container (that's where VS Code's
+# forwarding would show up), or from the host with `sandbox verify <name>`.
+# Exit status 1 if any check fails.
+set -u
+
+pass=0 fail=0 warn=0
+ok()   { printf '  \033[32mPASS\033[0m  %s\n' "$1"; pass=$((pass + 1)); }
+bad()  { printf '  \033[31mFAIL\033[0m  %s\n' "$1"; fail=$((fail + 1)); }
+note() { printf '  \033[33mWARN\033[0m  %s\n' "$1"; warn=$((warn + 1)); }
+expect_blocked() { # description, curl args...
+  local d=$1; shift
+  if curl -sS -o /dev/null --max-time 4 "$@" 2>/dev/null; then bad "$d is reachable"; else ok "$d is blocked"; fi
+}
+expect_open() {
+  local d=$1; shift
+  if curl -sS -o /dev/null --max-time 10 "$@" 2>/dev/null; then ok "$d is reachable"; else note "$d is NOT reachable"; fi
+}
+
+echo "== Privileges"
+[[ $(id -u) -ne 0 ]] && ok "running as $(id -un) (uid $(id -u))" || bad "running as root"
+capeff=$(awk '/^CapEff:/{print $2}' /proc/self/status)
+[[ $capeff =~ ^0+$ ]] && ok "no effective capabilities" || bad "capabilities present: CapEff=$capeff"
+capbnd=$(awk '/^CapBnd:/{print $2}' /proc/self/status)
+[[ $capbnd =~ ^0+$ ]] && ok "empty capability bounding set" || note "bounding set not empty: CapBnd=$capbnd"
+[[ $(awk '/^NoNewPrivs:/{print $2}' /proc/self/status) == 1 ]] && ok "no-new-privileges set" || bad "no-new-privileges NOT set"
+[[ $(awk '/^Seccomp:/{print $2}' /proc/self/status) == 2 ]] && ok "seccomp filter active" || note "seccomp filter not active"
+command -v sudo >/dev/null && bad "sudo is installed" || ok "no sudo"
+[[ -z $(find / -xdev -perm /6000 -type f -print -quit 2>/dev/null) ]] && ok "no setuid/setgid binaries" || note "setuid/setgid binaries present"
+nft list ruleset >/dev/null 2>&1 && bad "can read/modify nftables (has NET_ADMIN)" || ok "cannot touch firewall rules"
+
+echo "== Host credentials and sockets"
+guard_out=$(sandbox-guard 2>&1)
+if [[ $? -eq 0 ]]; then
+  ok "launch guard passes (no forwarded SSH/GPG agents, displays, engine sockets, VS Code credential helpers)"
+else
+  while read -r line; do [[ $line == "  - "* ]] && bad "${line#  - }"; done <<<"$guard_out"
+fi
+if ssh-add -l >/dev/null 2>&1; then bad "an SSH agent with keys is reachable"; else ok "no SSH agent keys reachable"; fi
+for d in "$HOME/.ssh" "$HOME/.aws" "$HOME/.docker" "$HOME/.kube"; do
+  [[ -e $d ]] && note "$d exists (check it doesn't contain host secrets)"
+done
+helpers=$(git config --get-all credential.helper 2>/dev/null | tr '\n' ' ')
+[[ -n $helpers ]] && note "git credential.helper: $helpers (fine if it's 'gh auth git-credential')" || ok "no git credential helper (push needs 'gh auth login')"
+
+echo "== Filesystem"
+[[ -d /workspace ]] && ok "/workspace is mounted" || bad "/workspace missing"
+if [[ -d /workspace ]]; then
+  t=/workspace/.sandbox-verify-$$
+  (touch "$t" && rm -f "$t") 2>/dev/null && ok "/workspace is writable" || bad "/workspace is not writable (uid mapping?)"
+fi
+others=$(ls /home 2>/dev/null | grep -vx node | tr '\n' ' ')
+[[ -z $others ]] && ok "no other home directories in /home" || note "extra entries in /home: $others"
+echo "  INFO  bind mounts (host path -> container path):"
+awk '$4 != "/" && $5 !~ "^/(proc|sys|dev|run/secrets)" {print "          " $4 " -> " $5}' /proc/self/mountinfo | sort -u | head -n 25
+if [[ -n ${SANDBOX_PROJECT_PATH:-} ]]; then
+  stray=$(awk -v p="$SANDBOX_PROJECT_PATH" '$4 ~ "^/(home|Users|root|var/home)/" && index($4, p) != 1 && $4 !~ "/(containers/storage|docker)/volumes/" && $4 !~ "/userdata/" {print $4}' /proc/self/mountinfo | sort -u | tr '\n' ' ')
+  [[ -z $stray ]] && ok "no host home paths mounted besides the project" || bad "unexpected host paths mounted: $stray"
+fi
+
+echo "== Network"
+expect_blocked "example.com (not allowlisted)" https://example.com
+gw=$(ip -4 route show default 2>/dev/null | awk '{print $3; exit}')
+[[ -n $gw ]] && expect_blocked "default gateway $gw" "http://$gw/"
+for h in host.containers.internal host.docker.internal; do
+  ip=$(getent ahostsv4 "$h" 2>/dev/null | awk '{print $1; exit}')
+  [[ -n $ip ]] || continue
+  for port in 22 80 443 8000; do expect_blocked "host via $h ($ip) port $port" --connect-timeout 3 "http://$ip:$port/"; done
+done
+for ns in $(awk '/^nameserver/{print $2}' /etc/resolv.conf); do
+  [[ $ns == *:* ]] && continue
+  expect_blocked "DNS server $ns on a non-DNS port" "http://$ns/"
+done
+expect_blocked "LAN address 192.168.1.1" http://192.168.1.1/
+expect_blocked "LAN address 10.0.0.1" http://10.0.0.1/
+if ip -6 addr show scope global 2>/dev/null | grep -q inet6; then
+  expect_blocked "IPv6 (ipv6.google.com)" -6 https://ipv6.google.com
+else
+  ok "no global IPv6 address"
+fi
+expect_open "api.anthropic.com" https://api.anthropic.com
+expect_open "github.com" https://github.com
+expect_open "registry.npmjs.org" https://registry.npmjs.org
+
+echo
+echo "Result: $pass passed, $warn warnings, $fail failed"
+[[ $fail -eq 0 ]]
