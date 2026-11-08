@@ -62,6 +62,18 @@ drop=(SSH_AUTH_SOCK SSH_AGENT_PID GPG_AGENT_INFO GIT_ASKPASS SSH_ASKPASS SUDO_AS
       VSCODE_GIT_ASKPASS_EXTRA_ARGS ELECTRON_RUN_AS_NODE DOCKER_HOST GH_TOKEN GITHUB_TOKEN
       GIT_CONFIG_PARAMETERS DISPLAY XAUTHORITY)
 for v in "${drop[@]}"; do unset "$v"; done
+# macOS: the `code` CLI does not exec the app. It runs `open -n -a ... --env K=V`,
+# and LaunchServices starts the app with launchd's user environment, which
+# always has SSH_AUTH_SOCK (launchd's ssh-agent socket) and, with XQuartz,
+# DISPLAY. `open --env` can only add or override variables, never remove them,
+# so unsetting does nothing there. Set them to "" instead: the CLI passes
+# `--env VAR=` through, and Dev Containers treats an empty value as unset.
+# (VSCODE_*/ELECTRON_* stay unset: the CLI and Electron handle those itself.)
+if [ "$(uname -s)" = Darwin ]; then
+  for v in "${drop[@]}"; do
+    case $v in VSCODE_*|ELECTRON_*) ;; *) export "$v=" ;; esac
+  done
+fi
 # Drop any inherited GIT_CONFIG_KEY_n/VALUE_n pairs before setting our own.
 for v in $(env | sed -n -E 's/^(GIT_CONFIG_(KEY|VALUE)_[0-9]+)=.*/\1/p'); do unset "$v"; done
 

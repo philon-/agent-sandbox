@@ -112,6 +112,8 @@ t "devcontainer.json is valid JSON" devjson 'pass'
 t "dev container drops all capabilities and sets no-new-privileges" \
   devjson 'assert "--cap-drop=ALL" in d["runArgs"] and "--security-opt=no-new-privileges" in d["runArgs"]'
 t "dev container joins the sidecar's network" devjson "assert '--network=container:$NET' in d['runArgs']"
+t "container machine settings turn off the git credential helper and git config copy" \
+  devjson "s = d['customizations']['vscode']['settings']; assert s['dev.containers.gitCredentialHelperConfigLocation'] == 'none' and s['dev.containers.copyGitConfig'] is False"
 t "workspace mount is the canonical project path" \
   devjson "assert d['workspaceMount'].startswith('type=bind,source=$P/demo,target=/workspace')"
 
@@ -141,7 +143,11 @@ cs_env() { env -i HOME="$T/fakehome" PATH=/usr/bin:/bin WAYLAND_DISPLAY=wayland-
   SANDBOX_CONFIG_FILE=/nonexistent SANDBOX_VSCODE_DATA_DIR="$T/vscode-data" SANDBOX_VSCODE_EXTENSIONS_DIR="$T/vscode-ext" \
   "$CODE_SANDBOX" --test-exec "$@"; }
 cs_env env >"$LOG" 2>&1
-hasnt "drops SSH_AUTH_SOCK, DISPLAY and askpass variables" '^(SSH_AUTH_SOCK|DISPLAY|SSH_ASKPASS|GIT_ASKPASS)='
+# Unset on Linux; set to "" on macOS (so `open --env` overrides launchd's values).
+hasnt "drops SSH_AUTH_SOCK, DISPLAY and askpass variables" '^(SSH_AUTH_SOCK|DISPLAY|SSH_ASKPASS|GIT_ASKPASS)=.'
+if [ "$(uname -s)" = Darwin ]; then
+  has "blanks SSH_AUTH_SOCK so launchd's agent isn't used (macOS)" '^SSH_AUTH_SOCK=$'
+fi
 has "ignores the host's global git config" '^GIT_CONFIG_GLOBAL=/dev/null$'
 printf 'protocol=https\nhost=github.com\n\n' | cs_env git credential fill >"$LOG" 2>&1
 hasnt "git credential fill returns nothing (a helper IS configured in HOME)" 'password='
