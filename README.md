@@ -70,7 +70,7 @@ Host ─────────────────────────
   ▼
   rootless Podman ───────────────────────────────────────────────────────────────
    ┌ sandbox-<name>-net (sidecar) ──────────┐   ┌ dev container ───────────────────┐
-   │ root + NET_ADMIN only                  │   │ user node, no capabilities,      │
+   │ root + NET_ADMIN only                  │   │ user dev, no capabilities,       │
    │ nftables: allowlist only; LAN, host,   │◄──┤ no-new-privileges, joins the     │
    │ IPv6 blocked                           │net│ sidecar's network namespace      │
    │ reads the config dir (read-only)       │ns │ /workspace ← your project (rw)   │
@@ -456,7 +456,7 @@ Move or clone the project into `~/Documents/Development/`, or change
 `SANDBOX_PROJECTS_DIR` in `~/.config/claude-sandbox/config.env`.
 
 **Permission denied writing `/workspace`**
-On Podman, the project is mapped so your host user is `node` (uid 1000) in the
+On Podman, the project is mapped so your host user is `dev` (uid 1000) in the
 container. If you created the project folder as another user, `chown` it to
 yourself on the host. On macOS, check that the VM or Docker Desktop shares the
 projects dir.

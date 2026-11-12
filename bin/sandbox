@@ -185,7 +185,7 @@ render() {
     [ -f "$CFG/Containerfile.extra" ] && cat "$CFG/Containerfile.extra"
     echo
     echo "# ---- end Containerfile.extra ----"
-    echo "USER node"
+    echo "USER dev"
     echo "WORKDIR /workspace"
   } >"$dc/Containerfile"
 
@@ -215,8 +215,8 @@ render() {
   "workspaceMount": $(json_str "type=bind,source=$SANDBOX_PROJECT_PATH,target=/workspace$z"),
   "workspaceFolder": "/workspace",
 
-  "containerUser": "node",
-  "remoteUser": "node",
+  "containerUser": "dev",
+  "remoteUser": "dev",
   "updateRemoteUserUID": false,
 
   "runArgs": [$userns_arg
@@ -232,15 +232,15 @@ render() {
 
   // Persistent state that survives rebuilds. These are named volumes, not host directories.
   "mounts": [
-    $(json_str "type=volume,source=sandbox-$SANDBOX_NAME-claude,target=/home/node/.claude"),
-    $(json_str "type=volume,source=sandbox-$SANDBOX_NAME-config,target=/home/node/.config"),
-    $(json_str "type=volume,source=sandbox-$SANDBOX_NAME-cache,target=/home/node/.cache")
+    $(json_str "type=volume,source=sandbox-$SANDBOX_NAME-claude,target=/home/dev/.claude"),
+    $(json_str "type=volume,source=sandbox-$SANDBOX_NAME-config,target=/home/dev/.config"),
+    $(json_str "type=volume,source=sandbox-$SANDBOX_NAME-cache,target=/home/dev/.cache")
   ],
 
   "containerEnv": {
     "SANDBOX_NAME": $(json_str "$SANDBOX_NAME"),
     "SANDBOX_PROJECT_PATH": $(json_str "$SANDBOX_PROJECT_PATH"),
-    "CLAUDE_CONFIG_DIR": "/home/node/.claude",
+    "CLAUDE_CONFIG_DIR": "/home/dev/.claude",
     "GIT_AUTHOR_NAME": $(json_str "$SANDBOX_GIT_NAME"),
     "GIT_AUTHOR_EMAIL": $(json_str "$SANDBOX_GIT_EMAIL"),
     "GIT_COMMITTER_NAME": $(json_str "$SANDBOX_GIT_NAME"),
@@ -448,7 +448,7 @@ cmd_verify() {
   # Tell verify which private addresses you allowlisted, so it doesn't report them as leaks.
   local lan
   lan=$(sed -e 's/#.*//' "$CFG/allowlist.txt" 2>/dev/null | tr -s ' \t\r' '\n\n\n' | grep -E '^[0-9./]+$' | tr '\n' ' ' || true)
-  rt exec -u node -e "SANDBOX_VERIFY_ALLOWED=$lan" "$id" /usr/local/bin/sandbox-verify
+  rt exec -u dev -e "SANDBOX_VERIFY_ALLOWED=$lan" "$id" /usr/local/bin/sandbox-verify
 }
 
 cmd_down() {

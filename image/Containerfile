@@ -59,11 +59,16 @@ RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
 COPY --chmod=0755 sandbox-guard sandbox-verify sandbox-firewall sandbox-credential-probe /usr/local/bin/
 COPY --chmod=0644 allowlist.txt /etc/sandbox/allowlist.txt
 
-RUN corepack enable \
+# The node image ships a "node" user (uid/gid 1000). Rename it to "dev" and keep
+# the ids: Podman's --userns=keep-id:uid=1000,gid=1000 maps your host user to 1000.
+RUN usermod --login dev --home /home/dev --move-home node \
+ && groupmod --new-name dev node \
+ && [ "$(id -u dev):$(id -g dev)" = "1000:1000" ] \
+ && corepack enable \
  && mkdir -p /etc/sandbox/project /workspace \
-      /home/node/.claude /home/node/.config/git /home/node/.cache \
- && touch /home/node/.config/git/config \
- && chown -R node:node /workspace /home/node \
+      /home/dev/.claude /home/dev/.config/git /home/dev/.cache \
+ && touch /home/dev/.config/git/config \
+ && chown -R dev:dev /workspace /home/dev \
  && git config --system init.defaultBranch main \
  && git config --system safe.directory '*' \
  # Remove setuid/setgid bits. no-new-privileges already makes them inert; this is a second layer.
@@ -75,15 +80,22 @@ RUN corepack enable \
  && if [ -n "$(find / -xdev -perm /6000 -type f -print -quit)" ]; then \
       echo "setuid/setgid binaries left in image" >&2; exit 1; fi
 
-ENV CLAUDE_CONFIG_DIR=/home/node/.claude \
+# Locale: the image only has C, C.UTF-8 and POSIX, but the VS Code terminal sets
+# LANG from the host (e.g. en_US.UTF-8). Strict tools such as LuaTeX then exit
+# with "Unable to read locale data". LC_ALL takes precedence over that LANG.
+# A project that installs `locales` can override both in its Containerfile.extra.
+ENV LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8
+
+ENV CLAUDE_CONFIG_DIR=/home/dev/.claude \
     DISABLE_AUTOUPDATER=1 \
     COREPACK_ENABLE_DOWNLOAD_PROMPT=0 \
-    GIT_CONFIG_GLOBAL=/home/node/.config/git/config \
+    GIT_CONFIG_GLOBAL=/home/dev/.config/git/config \
     SHELL=/bin/bash
 
 LABEL org.opencontainers.image.title="claude-sandbox-base" \
       org.opencontainers.image.description="Polyglot dev image for sandboxed Claude Code sessions"
 
-USER node
+USER dev
 WORKDIR /workspace
 CMD ["sleep", "infinity"]

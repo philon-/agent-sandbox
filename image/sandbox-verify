@@ -93,7 +93,7 @@ if [[ -d /workspace ]]; then
   (touch "$t" && rm -f "$t") 2>/dev/null && ok "/workspace is writable" || bad "/workspace is not writable (uid mapping?)"
 fi
 others=""
-for h in /home/*; do [[ -e $h && $h != /home/node ]] && others+="${h#/home/} "; done
+for h in /home/*; do [[ -e $h && $h != /home/dev ]] && others+="${h#/home/} "; done
 [[ -z $others ]] && ok "no other home directories in /home" || note "extra entries in /home: $others"
 echo "  INFO  bind mounts (host path -> container path):"
 awk '$4 != "/" && $5 !~ "^/(proc|sys|dev|run/secrets)" {print "          " $4 " -> " $5}' /proc/self/mountinfo | sort -u | head -n 25

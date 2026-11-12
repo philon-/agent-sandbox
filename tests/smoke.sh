@@ -55,7 +55,7 @@ f() { local d=$1; shift; if "$@" >"$LOG" 2>&1; then bad "$d (unexpectedly succee
 has() { if grep -Eq -- "$2" "$LOG"; then ok "$1"; else bad "$1 (output lacks /$2/)"; sed 's/^/        /' "$LOG" | tail -n 15; fi; }
 hasnt() { if grep -Eq -- "$2" "$LOG"; then bad "$1 (output has /$2/)"; sed 's/^/        /' "$LOG" | tail -n 15; else ok "$1"; fi; }
 sb() { "$SANDBOX" "$@"; }
-dexec() { "$RT" exec -u node "$DEV" "$@"; }
+dexec() { "$RT" exec -u dev "$DEV" "$@"; }
 
 cleanup() {
   if [ $KEEP = 1 ]; then echo "kept: $T, containers $DEV $NET, image $IMG"; return; fi
@@ -187,14 +187,14 @@ sys.stdout.write("\0".join(out) + "\0")')
   f "no global IPv6 address in the dev container" sh -c "$RT exec $DEV ip -6 addr show scope global | grep -q inet6"
 
   echo "== Guard and verify catch leaks"
-  "$RT" exec -u node -e SSH_AUTH_SOCK=/tmp/agent.sock "$DEV" sandbox-guard >"$LOG" 2>&1; rc=$?
+  "$RT" exec -u dev -e SSH_AUTH_SOCK=/tmp/agent.sock "$DEV" sandbox-guard >"$LOG" 2>&1; rc=$?
   if [ $rc = 78 ]; then ok "guard refuses with a forwarded SSH agent (exit 78)"; else bad "guard exit $rc with SSH_AUTH_SOCK set"; fi
-  f "verify FAILS with a forwarded SSH agent and display" "$RT" exec -u node -e SSH_AUTH_SOCK=/tmp/agent.sock -e DISPLAY=:0 "$DEV" sandbox-verify
+  f "verify FAILS with a forwarded SSH agent and display" "$RT" exec -u dev -e SSH_AUTH_SOCK=/tmp/agent.sock -e DISPLAY=:0 "$DEV" sandbox-verify
   has "  and reports the guard's reasons" 'FAIL.*guard: SSH_AUTH_SOCK'
-  f "guard refuses with a forwarded Wayland socket" "$RT" exec -u node "$DEV" sh -c 'touch /tmp/vscode-wayland-x.sock; sandbox-guard; rc=$?; rm -f /tmp/vscode-wayland-x.sock; exit $rc'
+  f "guard refuses with a forwarded Wayland socket" "$RT" exec -u dev "$DEV" sh -c 'touch /tmp/vscode-wayland-x.sock; sandbox-guard; rc=$?; rm -f /tmp/vscode-wayland-x.sock; exit $rc'
 
   # A stand-in for VS Code's credential relay socket, answering like a host that leaks.
-  "$RT" exec -i -u node "$DEV" sh -c 'cat >/tmp/fake-relay.py' <<'PY'
+  "$RT" exec -i -u dev "$DEV" sh -c 'cat >/tmp/fake-relay.py' <<'PY'
 import json, os, socketserver, sys
 from http.server import BaseHTTPRequestHandler
 mode, path = sys.argv[1], sys.argv[2]
@@ -215,8 +215,8 @@ if os.path.exists(path): os.unlink(path)
 socketserver.UnixStreamServer(path, H).serve_forever()
 PY
   relay() { # mode
-    "$RT" exec -u node "$DEV" sh -c 'pkill -f "[f]ake-relay.py"; rm -f /tmp/vscode-remote-containers-ipc-smoke.sock' >/dev/null 2>&1
-    "$RT" exec -d -u node "$DEV" python3 -I /tmp/fake-relay.py "$1" /tmp/vscode-remote-containers-ipc-smoke.sock >/dev/null
+    "$RT" exec -u dev "$DEV" sh -c 'pkill -f "[f]ake-relay.py"; rm -f /tmp/vscode-remote-containers-ipc-smoke.sock' >/dev/null 2>&1
+    "$RT" exec -d -u dev "$DEV" python3 -I /tmp/fake-relay.py "$1" /tmp/vscode-remote-containers-ipc-smoke.sock >/dev/null
     for _ in 1 2 3 4 5 6 7 8 9 10; do dexec test -S /tmp/vscode-remote-containers-ipc-smoke.sock && return 0; sleep 0.5; done
     return 1
   }
@@ -224,7 +224,7 @@ PY
   f "credential probe catches a relay that returns host git/Docker credentials" dexec sandbox-credential-probe
   has "  (git)" 'git credential for github.com'
   has "  (Docker)" 'Docker registry credentials'
-  "$RT" exec -u node "$DEV" sandbox-guard >"$LOG" 2>&1; rc=$?
+  "$RT" exec -u dev "$DEV" sandbox-guard >"$LOG" 2>&1; rc=$?
   if [ $rc = 78 ]; then ok "guard refuses to start Claude when the relay leaks"; else bad "guard exit $rc with a leaking relay"; fi
   f "verify FAILS when the relay leaks" dexec sandbox-verify
   relay askpass
@@ -233,7 +233,7 @@ PY
   t "credential probe passes when the relay returns nothing" dexec sandbox-credential-probe
   dexec sandbox-verify >"$LOG" 2>&1
   has "verify reports the relay as clean" 'PASS.*credential relay returns no host'
-  "$RT" exec -u node "$DEV" sh -c 'pkill -f "[f]ake-relay.py"; rm -f /tmp/vscode-remote-containers-ipc-smoke.sock /tmp/fake-relay.py' >/dev/null 2>&1
+  "$RT" exec -u dev "$DEV" sh -c 'pkill -f "[f]ake-relay.py"; rm -f /tmp/vscode-remote-containers-ipc-smoke.sock /tmp/fake-relay.py' >/dev/null 2>&1
 
   echo "== Allowlist changes"
   online=0; dexec curl -sS -o /dev/null --max-time 10 https://api.anthropic.com >/dev/null 2>&1 && online=1
