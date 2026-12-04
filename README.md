@@ -314,7 +314,7 @@ The agent can't see this folder.
 
 | File | What | Apply with |
 |---|---|---|
-| `sandbox.env` | project path, CPUs, memory, PID limit, extra VS Code extensions, git author name and email | `sandbox regen <name>`, then *Rebuild Container* |
+| `sandbox.env` | project path, CPUs, memory, PID limit, extra VS Code extensions, git author name and email, additional networks | `sandbox regen <name>`, then *Rebuild Container* |
 | `allowlist.txt` | extra outbound hosts, IPs and **LAN devices** (private IPs must be listed explicitly) | `sandbox firewall <name> refresh` (no restart needed) |
 | `Containerfile.extra` | extra packages for this project (runs as root at build time) | `sandbox regen <name>`, then *Rebuild Container* |
 | `.devcontainer/*` | **generated**, don't edit | n/a |
@@ -334,7 +334,42 @@ PyPI, Go, crates.io and VS Code. Changing it needs `sandbox build-base`; then
 close the project's window, run `sandbox down <name>`, and open it again. The
 sidecar is replaced automatically.
 
+### Connecting to other containers on additional networks
+
+If you're running other containers on custom networks (using `podman network create`), 
+you can connect your sandbox to those networks so the dev container can communicate with them.
+
+Edit `~/Documents/Development/devcontainers/<name>/sandbox.env` and set:
+```
+SANDBOX_ADDITIONAL_NETWORKS='network1 network2 ...'
+```
+
+The networks will be created if they don't exist, and the sandbox's firewall sidecar will
+be connected to them. The dev container will then be able to reach other containers on
+those networks.
+
+Example: connecting to a Companion container on a custom network:
+```bash
+# Create the network (if not already created)
+podman network create companion-net
+
+# Start a Companion service container on that network
+podman run -d --name companion-service --network companion-net \
+  --cap-drop=ALL --security-opt=no-new-privileges \
+  -v ~/Documents/Development/Companion/companion-module-navori:/opt/modules/navori:ro,z \
+  <companion-image>:<pinned-version>
+
+# Update the sandbox config
+echo "SANDBOX_ADDITIONAL_NETWORKS='companion-net'" >> ~/Documents/Development/devcontainers/myproject/sandbox.env
+
+# Apply the changes
+sandbox regen myproject
+```
+
+Inside the sandbox, you can then reach the Companion service at `companion-service:8000`.
+
 ### Running other services (e.g. Companion)
+
 
 Run them as separate containers, not on the host. Treat such a container as
 running agent-written code: the module folder is mounted read-only, nothing

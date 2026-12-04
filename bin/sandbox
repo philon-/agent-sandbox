@@ -35,6 +35,7 @@ SANDBOX_CONFIG_FILE=${SANDBOX_CONFIG_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/cla
 : "${SANDBOX_DEFAULT_MEMORY:=8g}"
 : "${SANDBOX_DEFAULT_PIDS:=4096}"
 : "${SANDBOX_DEFAULT_EXTENSIONS:=}"
+: "${SANDBOX_DEFAULT_ADDITIONAL_NETWORKS:=}"
 
 OS=$(uname -s)
 
@@ -94,6 +95,7 @@ load_project() {
   [ "${SANDBOX_NAME:-}" = "$1" ] || die "$c/sandbox.env has SANDBOX_NAME='${SANDBOX_NAME:-}', expected '$1'"
   [ -n "${SANDBOX_PROJECT_PATH:-}" ] || die "$c/sandbox.env does not set SANDBOX_PROJECT_PATH"
   : "${SANDBOX_CPUS:=$SANDBOX_DEFAULT_CPUS}" "${SANDBOX_MEMORY:=$SANDBOX_DEFAULT_MEMORY}" \
+    "${SANDBOX_ADDITIONAL_NETWORKS:=$SANDBOX_DEFAULT_ADDITIONAL_NETWORKS}" \
     "${SANDBOX_PIDS:=$SANDBOX_DEFAULT_PIDS}" "${SANDBOX_EXTENSIONS:=}" \
     "${SANDBOX_GIT_NAME:=}" "${SANDBOX_GIT_EMAIL:=}"
   check_limits "$SANDBOX_CPUS" "$SANDBOX_MEMORY" "$SANDBOX_PIDS" "$c/sandbox.env: "
@@ -104,6 +106,11 @@ check_limits() { # cpus memory pids [message prefix]
   [[ $1 =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "${4:-}CPUs must be a number like 4 or 2.5 (got '$1')"
   [[ $2 =~ ^[0-9]+[kmgKMG]?$ ]] || die "${4:-}memory must look like 8g (got '$2')"
   [[ $3 =~ ^[0-9]+$ ]] || die "${4:-}PID limit must be a whole number (got '$3')"
+}
+
+valid_network_name() {
+  [[ $1 =~ ^[a-z0-9][a-z0-9_.-]{0,251}$ ]] || die "invalid network name '$1' (lowercase letters, digits, '_', '.', '-'; max 252 chars)"
+  return 0
 }
 
 # The projects dir itself must be a dedicated folder: not /, not your home or a
@@ -273,16 +280,17 @@ EOF
 # ---------------------------------------------------------------- commands
 
 cmd_new() {
-  local name=${1:-}; [ -n "$name" ] || die "usage: sandbox new <name> [--path DIR] [--cpus N] [--memory SIZE] [--extensions 'id id']"
+  local name=${1:-}; [ -n "$name" ] || die "usage: sandbox new <name> [--path DIR] [--cpus N] [--memory SIZE] [--extensions 'id id'] [--networks 'net net']"
   shift; valid_name "$name"
   local path="$SANDBOX_PROJECTS_DIR/$name" cpus=$SANDBOX_DEFAULT_CPUS mem=$SANDBOX_DEFAULT_MEMORY
-  local exts=$SANDBOX_DEFAULT_EXTENSIONS
+  local exts=$SANDBOX_DEFAULT_EXTENSIONS nets=$SANDBOX_DEFAULT_ADDITIONAL_NETWORKS
   while [ $# -gt 0 ]; do
     case $1 in
       --path) path=${2:?}; shift 2 ;;
       --cpus) cpus=${2:?}; shift 2 ;;
       --memory) mem=${2:?}; shift 2 ;;
       --extensions) exts=${2?}; shift 2 ;;
+      --networks) nets=${2?}; shift 2 ;;
       *) die "unknown option $1" ;;
     esac
   done
@@ -305,6 +313,10 @@ cmd_new() {
     echo "# Identity for commits made inside the container (no host .gitconfig is copied in)."
     printf 'SANDBOX_GIT_NAME=%q\n' "$(git config --global user.name 2>/dev/null || true)"
     printf 'SANDBOX_GIT_EMAIL=%q\n' "$(git config --global user.email 2>/dev/null || true)"
+    echo "# Additional podman networks to connect to (space-separated network names)."
+    echo "# The sandbox container will be able to reach other containers on these networks."
+    echo "# Networks are created if they don't exist."
+    printf 'SANDBOX_ADDITIONAL_NETWORKS=%q\n' "$nets"
   } >"$c/sandbox.env"
   cp "$SANDBOX_REPO/templates/allowlist.txt" "$c/allowlist.txt"
   cp "$SANDBOX_REPO/templates/Containerfile.extra" "$c/Containerfile.extra"
@@ -416,6 +428,26 @@ cmd_net_up() {
       rt restart "$i" >/dev/null
     done
   fi
+  # Connect sidecar to additional networks
+  if [ -n "$SANDBOX_ADDITIONAL_NETWORKS" ]; then
+    local nw
+    for nw in $SANDBOX_ADDITIONAL_NETWORKS; do
+      valid_network_name "$nw"
+      # Create network if it doesn't exist
+      if ! rt network inspect "$nw" >/dev/null 2>&1; then
+        info "creating network $nw"
+        rt network create "$nw" >/dev/null || die "failed to create network $nw"
+      fi
+      # Connect sidecar to network
+      info "connecting firewall sidecar to network $nw"
+      rt network connect "$nw" "$net" 2>/dev/null || {
+        # Network connection might fail if sidecar is already connected
+        rt network disconnect "$nw" "$net" 2>/dev/null || true
+        rt network connect "$nw" "$net" >/dev/null || die "failed to connect sidecar to network $nw"
+      }
+    done
+  fi
+
   info "firewall ready for '$SANDBOX_NAME'"
 }
 
@@ -609,7 +641,7 @@ Machine:
   sandbox doctor                 check this machine's setup
 
 Projects (source in \$SANDBOX_PROJECTS_DIR, configs in \$SANDBOX_CONFIGS_DIR):
-  sandbox new <name> [--path DIR] [--cpus N] [--memory 8g] [--extensions 'pub.ext ...']
+  sandbox new <name> [--path DIR] [--cpus N] [--memory 8g] [--extensions 'pub.ext ...'] [--networks 'net ...']
   sandbox open <name>            open the project inside its container (hardened VS Code)
   sandbox verify <name>          run the isolation checks in the running container
   sandbox regen <name>|--all     re-render configs after editing sandbox.env or updating this repo
