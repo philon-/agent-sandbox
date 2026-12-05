@@ -336,37 +336,32 @@ sidecar is replaced automatically.
 
 ### Connecting to other containers on additional networks
 
-If you're running other containers on custom networks (using `podman network create`), 
-you can connect your sandbox to those networks so the dev container can communicate with them.
+To let the sandbox reach a container on an existing podman network, list that
+network in `sandbox.env`:
 
-Edit `~/Documents/Development/devcontainers/<name>/sandbox.env` and set:
 ```
 SANDBOX_ADDITIONAL_NETWORKS='network1 network2 ...'
 ```
 
-The networks will be created if they don't exist, and the sandbox's firewall sidecar will
-be connected to them. The dev container will then be able to reach other containers on
-those networks.
+The networks must already exist. The firewall sidecar joins them (the dev container
+shares its network namespace), so container names on those networks resolve.
+Without extra networks the sidecar uses pasta; with them it uses a bridge, because
+pasta can't join other networks.
 
-Example: connecting to a Companion container on a custom network:
+The firewall allows every address on those networks' subnets, so any container on
+them is reachable. The one exception is each network's gateway (e.g. `10.89.0.1`),
+which is your host: it stays blocked (except DNS), so the sandbox can't reach host
+services through it. Only list networks whose containers you're happy for the agent
+to reach.
+
 ```bash
-# Create the network (if not already created)
 podman network create companion-net
-
-# Start a Companion service container on that network
-podman run -d --name companion-service --network companion-net \
-  --cap-drop=ALL --security-opt=no-new-privileges \
-  -v ~/Documents/Development/Companion/companion-module-navori:/opt/modules/navori:ro,z \
-  <companion-image>:<pinned-version>
-
-# Update the sandbox config
-echo "SANDBOX_ADDITIONAL_NETWORKS='companion-net'" >> ~/Documents/Development/devcontainers/myproject/sandbox.env
-
-# Apply the changes
-sandbox regen myproject
+podman run -d --name companion-dev --network companion-net ... <image>
+# add SANDBOX_ADDITIONAL_NETWORKS='companion-net' to sandbox.env, then:
+sandbox regen myproject          # then close the window, 'sandbox down myproject', and open it again
 ```
 
-Inside the sandbox, you can then reach the Companion service at `companion-service:8000`.
+Inside the sandbox the service is then at `companion-dev:8000`.
 
 ### Running other services (e.g. Companion)
 

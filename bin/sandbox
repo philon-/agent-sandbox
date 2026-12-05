@@ -159,6 +159,14 @@ containers() { # name role [extra ps args]
 }
 net_name() { echo "sandbox-$1-net"; }
 
+# IPv4 "subnet=gateway" pairs of a runtime network, space separated.
+net_subnets() {
+  local f
+  if [ "$(runtime)" = podman ]; then f='{{range .Subnets}}{{.Subnet}}={{.Gateway}} {{end}}'
+  else f='{{range .IPAM.Config}}{{.Subnet}}={{.Gateway}} {{end}}'; fi
+  rt network inspect -f "$f" "$1" | tr ' ' '\n' | grep -E '^[0-9.]+/[0-9]+=' | tr '\n' ' ' || true
+}
+
 # ---------------------------------------------------------------- render
 
 render() {
@@ -313,9 +321,8 @@ cmd_new() {
     echo "# Identity for commits made inside the container (no host .gitconfig is copied in)."
     printf 'SANDBOX_GIT_NAME=%q\n' "$(git config --global user.name 2>/dev/null || true)"
     printf 'SANDBOX_GIT_EMAIL=%q\n' "$(git config --global user.email 2>/dev/null || true)"
-    echo "# Additional podman networks to connect to (space-separated network names)."
-    echo "# The sandbox container will be able to reach other containers on these networks."
-    echo "# Networks are created if they don't exist."
+    echo "# Existing podman networks the sandbox joins (space separated), to reach containers on them."
+    echo "# Every address on them is reachable except the network gateway (the host)."
     printf 'SANDBOX_ADDITIONAL_NETWORKS=%q\n' "$nets"
   } >"$c/sandbox.env"
   cp "$SANDBOX_REPO/templates/allowlist.txt" "$c/allowlist.txt"
@@ -372,8 +379,22 @@ cmd_net_up() {
     --sysctl net.ipv6.conf.all.disable_ipv6=1 --sysctl net.ipv6.conf.default.disable_ipv6=1
     -v "$CFG:/etc/sandbox/project:ro$z"
     --entrypoint /usr/local/bin/sandbox-firewall)
-  # pasta: no gateway-to-host mapping, no port forwarding from the namespace to the host.
-  [ "$(runtime)" = podman ] && args+=(--network "pasta:--no-map-gw,-T,none,-U,none")
+  # Default: pasta, with no gateway-to-host mapping and no port forwarding from the namespace to the host.
+  # With extra networks the sidecar must not use pasta (rootless podman picks it when --network is omitted
+  # and it can't join other networks), so it starts on the first network and is connected to the rest below.
+  local nets=() nw subnets=""
+  for nw in $SANDBOX_ADDITIONAL_NETWORKS; do
+    valid_network_name "$nw"
+    rt network inspect "$nw" >/dev/null 2>&1 || die "network '$nw' not found; create it first: $(runtime) network create $nw"
+    nets+=("$nw")
+    subnets="$subnets$(net_subnets "$nw")"
+  done
+  if [ ${#nets[@]} -gt 0 ]; then
+    args+=(--network "${nets[0]}" --label "claude-sandbox.networks=$SANDBOX_ADDITIONAL_NETWORKS"
+      -e "SANDBOX_NETWORKS=$subnets")
+  elif [ "$(runtime)" = podman ]; then
+    args+=(--network "pasta:--no-map-gw,-T,none,-U,none")
+  fi
   # Fingerprint of the sidecar definition plus the exact base image. A sidecar
   # created from an older image or an older version of this script is replaced.
   spec=$(printf '%s\n' "${args[@]}" "$image" | cksum | awk '{print $1}')
@@ -428,25 +449,19 @@ cmd_net_up() {
       rt restart "$i" >/dev/null
     done
   fi
-  # Connect sidecar to additional networks
-  if [ -n "$SANDBOX_ADDITIONAL_NETWORKS" ]; then
-    local nw
-    for nw in $SANDBOX_ADDITIONAL_NETWORKS; do
-      valid_network_name "$nw"
-      # Create network if it doesn't exist
-      if ! rt network inspect "$nw" >/dev/null 2>&1; then
-        info "creating network $nw"
-        rt network create "$nw" >/dev/null || die "failed to create network $nw"
-      fi
-      # Connect sidecar to network
+  # The first extra network was set at creation; connect the others. Each network adds a DNS
+  # resolver, so the firewall is re-applied to allow it.
+  local joined=0 idx=1
+  while [ $idx -lt ${#nets[@]} ]; do
+    nw=${nets[$idx]}
+    if ! rt inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$net" | tr ' ' '\n' | grep -qx "$nw"; then
       info "connecting firewall sidecar to network $nw"
-      rt network connect "$nw" "$net" 2>/dev/null || {
-        # Network connection might fail if sidecar is already connected
-        rt network disconnect "$nw" "$net" 2>/dev/null || true
-        rt network connect "$nw" "$net" >/dev/null || die "failed to connect sidecar to network $nw"
-      }
-    done
-  fi
+      rt network connect "$nw" "$net" || die "failed to connect sidecar to network $nw"
+      joined=1
+    fi
+    idx=$((idx + 1))
+  done
+  [ $joined = 0 ] || rt exec "$net" /usr/local/bin/sandbox-firewall apply
 
   info "firewall ready for '$SANDBOX_NAME'"
 }
