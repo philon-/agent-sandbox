@@ -270,7 +270,7 @@ PY
   has "  (git)" 'git credential for github.com'
   has "  (Docker)" 'Docker registry credentials'
   "$RT" exec -u dev "$DEV" sandbox-guard >"$LOG" 2>&1; rc=$?
-  if [ $rc = 78 ]; then ok "guard refuses to start Claude when the relay leaks"; else bad "guard exit $rc with a leaking relay"; fi
+  if [ $rc = 78 ]; then ok "guard refuses to start the agent when the relay leaks"; else bad "guard exit $rc with a leaking relay"; fi
   f "verify FAILS when the relay leaks" dexec sandbox-verify
   relay askpass
   f "credential probe catches a host password prompt" dexec sandbox-credential-probe

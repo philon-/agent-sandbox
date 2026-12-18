@@ -674,7 +674,7 @@ cmd_doctor() {
   fi
   if [ "$OS" = Linux ]; then
     if grep -qx docker <<< "$(id -nG | tr ' ' '\n')"; then
-      warn "you are in the 'docker' group: any process you run (including Claude on the host) can become root. Consider: sudo gpasswd -d $(id -un) docker"; ok=0
+      warn "you are in the 'docker' group: any process you run (including an AI agent on the host) can become root. Consider: sudo gpasswd -d $(id -un) docker"; ok=0
     else echo "OK   not in the docker group"; fi
     if selinux_on; then echo "OK   SELinux enabled ($(getenforce 2>/dev/null)), mounts are relabeled"
     else echo "INFO SELinux not enabled; isolation relies on namespaces, seccomp and capabilities"; fi

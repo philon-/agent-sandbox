@@ -1,13 +1,18 @@
 # agent-sandbox
 
-Run Claude Code (with `--dangerously-skip-permissions` if you like) inside a
-VS Code dev container that **can't reach your host**. It has no access to your
-home directory, SSH keys, git or registry credentials, container engine,
-display, LAN or host services. Only the one project folder you choose is shared.
+Run an AI coding agent (Claude Code, Mistral Vibe, …) inside a VS Code dev
+container that **can't reach your host**. It has no access to your home
+directory, SSH keys, git or registry credentials, container engine, display,
+LAN or host services. Only the one project folder you choose is shared.
 
 This repo is a reusable template. It holds:
 
-- a polyglot **base image** (Node 22, Python 3, Go, Rust, build tools, Claude Code CLI),
+- a polyglot **base image** (Node 22, Python 3, Go, Rust, build tools) that is
+  fully agent-agnostic,
+- **agent profiles** (`agents/`) — one directory per supported agent, holding
+  its CLI install snippet, egress allowlist, VS Code extension and state
+  volume wiring. Ships with `claude` and `vibe`; adding another agent is a new
+  profile directory, no core changes (see `agents/README.md`),
 - a **host CLI** (`sandbox`) that generates a locked-down dev container config
   for each project and runs the firewall,
 - a **hardened VS Code launcher** (`code-sandbox`) that starts a separate VS Code
@@ -40,16 +45,16 @@ The design assumes the agent may run *any* command, including malicious ones. It
 
 | Threat | How it's stopped |
 |---|---|
-| Read/write files outside the project | Only `~/Documents/Development/<project>` is bind-mounted, at `/workspace`. `sandbox new` refuses anything outside the projects dir, hidden folders, the configs dir and this repo. Claude's state, `gh` and caches live in named volumes, not host directories. |
+| Read/write files outside the project | Only `~/Documents/Development/<project>` is bind-mounted, at `/workspace`. `sandbox new` refuses anything outside the projects dir, hidden folders, the configs dir and this repo. The agent's state, `gh` and caches live in named volumes, not host directories. |
 | Use your SSH keys or display | Separate VS Code instance (`code-sandbox`) started **without** `SSH_AUTH_SOCK`/`DISPLAY`: natively on Wayland on Linux; on macOS they're set to empty values, because the app otherwise gets launchd's ssh-agent. Git config copy, the git credential helper and Wayland socket forwarding are off (git config copy and the credential helper in the container's settings too). No GnuPG in the image (VS Code only forwards gpg-agent when `gpgconf` exists in the container). |
 | Get your git or registry passwords | The Dev Containers extension puts a socket in every container that lets *any* process there ask the host to run `git credential fill` and Docker credential helpers. No setting turns it off. `code-sandbox` therefore starts VS Code with a git environment that has no credential helpers and no password prompts, and with stub Docker credential helpers, so those requests come back empty. `sandbox-verify` and the guard test this by actually asking. |
 | Become root / escape | Rootless Podman, `--cap-drop=ALL`, `no-new-privileges`, seccomp, no sudo, no setuid binaries, SELinux labels on Linux. Process, memory and CPU limits. |
 | Reach the LAN or host services | The firewall runs in a **separate sidecar container** that owns the network namespace. The dev container joins it with zero capabilities, so it can't change the rules. Private, link-local and host addresses are blocked. Egress is allowlist-only. IPv6 is off. If the sidecar isn't running there is no network at all. |
 | Plant code that you then run on the host | Container config lives **outside** the project (the agent can't edit `devcontainer.json`, whose `initializeCommand` runs on the host). You never run git, yarn or the app on the host for sandboxed projects, and the sandbox VS Code instance doesn't offer to install extensions the project recommends (see [the rules](#daily-workflow-and-the-rules)). |
-| Start Claude in a leaky environment | Safety net: Claude starts only through `sandbox-guard`, which **refuses to launch** if it finds a forwarded agent, a display socket, an engine socket, a VS Code credential relay that returns host credentials, capabilities, or open egress. It catches a misconfigured launch, e.g. a window opened from your normal VS Code. It is not the boundary itself: code the agent writes and *you* later run in a terminal doesn't pass through it. |
+| Start the agent in a leaky environment | Safety net: agent CLIs start only through `sandbox-guard` (each profile installs its CLI as a shim that execs the guard), which **refuses to launch** if it finds a forwarded agent, a display socket, an engine socket, a VS Code credential relay that returns host credentials, capabilities, or open egress. It catches a misconfigured launch, e.g. a window opened from your normal VS Code. It is not the boundary itself: code the agent writes and *you* later run in a terminal doesn't pass through it. |
 
 What it does **not** protect: anything inside the project folder (use git as
-your undo), the Claude login token and the GitHub token you give the
+your undo), the agent login token and the GitHub token you give the
 container, data sent out through allowlisted hosts or DNS, and Docker registry
 passwords stored *inline* in `~/.docker/config.json` (`sandbox doctor` warns about those).
 See [Known limitations](#known-limitations).
@@ -64,6 +69,7 @@ Host ─────────────────────────
   │
   │  opens  ~/Documents/Development/devcontainers/<name>/   ← config, NOT visible to the agent
   │           ├─ sandbox.env, allowlist.txt, Containerfile.extra   (you edit these)
+  │           ├─ allowlist.agents.txt                             (generated from the agent profile)
   │           └─ .devcontainer/{devcontainer.json,Containerfile} (generated)
   │
   │  initializeCommand → sandbox net-up <name>  (host, trusted)
@@ -74,22 +80,29 @@ Host ─────────────────────────
    │ nftables: allowlist only; LAN, host,   │◄──┤ no-new-privileges, joins the     │
    │ IPv6 blocked                           │net│ sidecar's network namespace      │
    │ reads the config dir (read-only)       │ns │ /workspace ← your project (rw)   │
-   └────────────────────────────────────────┘   │ ~/.claude, ~/.config, ~/.cache   │
+   └────────────────────────────────────────┘   │ agent state, ~/.config, ~/.cache │
                                                 │   ← named volumes                │
-                                                │ VS Code server + Claude extension│
-                                                │   → sandbox-guard → claude       │
+                                                │ VS Code server + agent extension │
+                                                │   → shim → sandbox-guard → agent │
                                                 └──────────────────────────────────┘
 ```
 
-* **Base image** (`image/Containerfile`): built once per machine. It contains
-  the security scripts too, so rebuilding it updates every project.
-* **Per-project image**: `FROM` the base, plus your optional `Containerfile.extra`.
+* **Base image** (`image/Containerfile`): built once per machine. Toolchains and
+  the security scripts only — no agent CLI. The firewall sidecar runs it too.
+* **Per-project image**: `FROM` the base, plus the selected **agent profile's
+  `Containerfile.snippet`** (installs the agent CLI and its guard shim), plus
+  your optional `Containerfile.extra`. Rebuilding it picks up profile changes.
+* **Agent profiles** (`agents/<name>/`): `profile.env` (state dir, env var,
+  VS Code extension, settings, verify hosts — validated and rendered into
+  `devcontainer.json`), `Containerfile.snippet`, `allowlist.txt`, `README.md`
+  (login notes). See `agents/README.md` for the contract.
 * **The firewall sidecar** first blocks everything except DNS, then resolves
-  the allowlist to IPv4 addresses and installs the nftables rules. Before it
-  reports ready it checks that `1.1.1.1` and `example.com` are blocked. If it
-  isn't running, the dev container has no network at all, so it fails closed.
-  `sandbox net-up` replaces a sidecar that was created from an older base image
-  or an older version of this repo.
+  the allowlist — base list + agent profile list + project list — to IPv4
+  addresses and installs the nftables rules. Before it reports ready it checks
+  that `1.1.1.1` and `example.com` are blocked. If it isn't running, the dev
+  container has no network at all, so it fails closed. `sandbox net-up`
+  replaces a sidecar that was created from an older base image or an older
+  version of this repo.
 
 ---
 
@@ -108,7 +121,7 @@ failure cases). The VS Code GUI attach flow itself is not covered by the test.
    run without `DISPLAY` and Dev Containers would forward your X server into the
    container, so `code-sandbox` refuses to start.
 2. **Close the host-root hole.** If you're in the `docker` group, any process
-   you run (including Claude on the host) can become root via the Docker
+   you run (including an AI agent on the host) can become root via the Docker
    socket. Remove yourself and log out and back in:
    ```bash
    sudo gpasswd -d "$USER" docker
@@ -168,10 +181,13 @@ tests/smoke.sh        # ~2 min; uses a throwaway dir and cleans up after itself
 | Step | Result |
 |---|---|
 | Symlinks `sandbox`, `code-sandbox` | in `~/.local/bin` (make sure it's on your `PATH`) |
-| Machine config | `~/.config/agent-sandbox/config.env`: projects dir, configs dir, runtime, defaults |
+| Machine config | `~/.config/agent-sandbox/config.env`: projects dir, configs dir, runtime, defaults (incl. `SANDBOX_DEFAULT_AGENT`) |
 | Sandbox VS Code settings | `~/.config/Code-agent-sandbox/User/settings.json` (from `templates/vscode-settings.json`). If the file already exists and differs, it writes `settings.json.agent-sandbox-new` for you to merge |
 | Dev Containers extension | installed into `~/.vscode-agent-sandbox/extensions` (the sandbox instance only) |
 | Base image | `localhost/agent-sandbox-base:latest` (Podman) or `agent-sandbox-base:latest` (Docker) |
+
+**Upgrading from the old `claude-sandbox` naming?** Run `bin/sandbox migrate`
+once (see [Updating](#updating-the-template--using-it-on-another-machine)).
 
 **Use `code-sandbox` only for sandboxed projects.** Don't sign in to Settings
 Sync or GitHub in that instance. Being a clean, credential-free instance is what
@@ -200,13 +216,18 @@ Source code lives in `~/Documents/Development/<project>`. Configs are generated 
 ```bash
 sandbox new companion \
   --path ~/Documents/Development/Companion \
+  --agent vibe \
   --extensions "dbaeumer.vscode-eslint esbenp.prettier-vscode vitest.explorer"
 
 sandbox open companion
 ```
 
 * `--path` defaults to `~/Documents/Development/<name>`.
-* Also accepted: `--cpus 4`, `--memory 8g`.
+* `--agent` selects the agent profile (`claude`, `vibe`, …; default:
+  `SANDBOX_DEFAULT_AGENT` in the machine config, initially `claude`). It is
+  stored as `SANDBOX_AGENT` in the project's `sandbox.env` and can be changed
+  there later, followed by `sandbox regen <name>` and a container rebuild.
+* Also accepted: `--cpus 4`, `--memory 8g`, `--networks 'net1 net2'`.
 * The project folder is mounted as `/workspace`. A folder holding several repos
   (like `Companion/` with three modules) is fine. They all share one sandbox.
 
@@ -222,8 +243,8 @@ label stays on the folder; host tools keep working.
 
 `sandbox open <name>` launches `code-sandbox` straight into the container. It's
 the same as opening the config folder in `code-sandbox` and choosing *Dev
-Containers: Reopen in Container*. The first open builds the project image and
-starts the firewall sidecar.
+Containers: Reopen in Container*. The first open builds the project image
+(including the agent CLI install) and starts the firewall sidecar.
 
 ## First time inside a sandbox
 
@@ -237,13 +258,20 @@ bar shows `Dev Container: sandbox-<name>`).
    Every line should be PASS (WARN lines explain themselves). Running it from a
    VS Code terminal matters, because that's where editor forwarding and the
    credential relay show up. `sandbox verify <name>` from the host checks the
-   container itself and knows which LAN addresses you allowlisted.
+   container itself, knows which LAN addresses you allowlisted, and probes the
+   hosts your agent profile requires (e.g. `api.mistral.ai` for vibe).
 
-2. **Log in to Claude.** Open the Claude panel and sign in, or run `claude` in the
-   terminal and follow the login prompt. The login is stored in the
-   `sandbox-<name>-agent-claude` volume, separate from your host `~/.claude`, and
-   survives rebuilds. To run without permission prompts, choose *Bypass
-   permissions* in the panel's mode picker, or run `claude --dangerously-skip-permissions`.
+2. **Log in to the agent.** Each profile documents its login flow in
+   `agents/<agent>/README.md`:
+   * **claude**: run `claude` (or use the Claude panel) and follow the prompt;
+     the login lives in the `sandbox-<name>-agent-claude` volume. To run without
+     permission prompts, choose *Bypass permissions* in the panel or run
+     `claude --dangerously-skip-permissions`.
+   * **vibe**: run `vibe` and use the device flow (open the printed URL on your
+     host browser), or put `MISTRAL_API_KEY` in `~/.vibe/.env`. A first-run
+     config seeds `default_approval_policy = "auto-approve"` (Vibe's equivalent
+     of skip-permissions) and disables telemetry; edit `~/.vibe/config.toml`
+     to change either.
 
 3. **Give git a narrowly scoped GitHub token** (only if the agent should push).
    * On GitHub, go to *Settings → Developer settings → Fine-grained tokens → Generate*:
@@ -275,7 +303,7 @@ bar shows `Dev Container: sandbox-<name>`).
 ```bash
 sandbox open <name>          # or reopen the recent "[SANDBOX]" window in code-sandbox
 ```
-Work as usual: editor, terminal, tests, debugger and Claude all run in the
+Work as usual: editor, terminal, tests, debugger and the agent all run in the
 container. Review diffs in the Source Control view, then commit and push from
 there.
 
@@ -314,9 +342,10 @@ The agent can't see this folder.
 
 | File | What | Apply with |
 |---|---|---|
-| `sandbox.env` | project path, CPUs, memory, PID limit, extra VS Code extensions, git author name and email, additional networks | `sandbox regen <name>`, then *Rebuild Container* |
+| `sandbox.env` | project path, agent profile (`SANDBOX_AGENT`), agent version (`SANDBOX_AGENT_VERSION`), CPUs, memory, PID limit, extra VS Code extensions, git author name and email, additional networks | `sandbox regen <name>`, then *Rebuild Container* |
 | `allowlist.txt` | extra outbound hosts, IPs and **LAN devices** (private IPs must be listed explicitly) | `sandbox firewall <name> refresh` (no restart needed) |
 | `Containerfile.extra` | extra packages for this project (runs as root at build time) | `sandbox regen <name>`, then *Rebuild Container* |
+| `allowlist.agents.txt` | **generated** from the agent profile's `agents/<agent>/allowlist.txt` | re-render via `sandbox regen <name>` |
 | `.devcontainer/*` | **generated**, don't edit | n/a |
 
 Example: a Companion module that talks to a device at `192.168.1.50`:
@@ -329,10 +358,12 @@ invalid lines and prints a warning for each. If the new
 rules fail the self-test, it blocks all egress except DNS until you fix the
 list and refresh again.
 
-The base allowlist (`image/allowlist.txt`) covers Claude, GitHub, npm/yarn,
-PyPI, Go, crates.io and VS Code. Changing it needs `sandbox build-base`; then
-close the project's window, run `sandbox down <name>`, and open it again. The
-sidecar is replaced automatically.
+The base allowlist (`image/allowlist.txt`) covers GitHub, npm/yarn, PyPI, Go,
+crates.io and VS Code; each agent profile adds its own API hosts (Anthropic for
+claude, Mistral for vibe). Changing the base list needs `sandbox build-base`;
+then close the project's window, run `sandbox down <name>`, and open it again.
+The sidecar is replaced automatically. Changing a *profile's* list only needs
+`sandbox regen <name>` and a sidecar refresh — no image rebuild.
 
 ### Connecting to other containers on additional networks
 
@@ -365,7 +396,6 @@ Inside the sandbox the service is then at `companion-dev:8000`.
 
 ### Running other services (e.g. Companion)
 
-
 Run them as separate containers, not on the host. Treat such a container as
 running agent-written code: the module folder is mounted read-only, nothing
 else from the host is shared, it has no capabilities, and its port is published
@@ -393,7 +423,7 @@ runtime-specific flags, so don't sync them.
 ```bash
 # Update the template (any machine)
 cd ~/Documents/Development/agent-sandbox && git pull
-sandbox build-base --pull        # refresh the base image (new Claude Code, security fixes)
+sandbox build-base --pull        # refresh the base image (security fixes)
 sandbox regen --all              # re-render every project config
 tests/smoke.sh                   # optional: check the new version on this machine
 # Then for each project: close its window, `sandbox down <name>`, `sandbox open <name>`
@@ -403,22 +433,44 @@ tests/smoke.sh                   # optional: check the new version on this machi
 # New machine
 git clone … ~/Documents/Development/agent-sandbox
 ~/Documents/Development/agent-sandbox/bin/sandbox setup
-sandbox new <name> [--path …]    # once per project
+sandbox new <name> [--path …] [--agent …]    # once per project
 ```
 If `sandbox setup` reports that your sandbox VS Code settings differ from the
 template, merge `settings.json.agent-sandbox-new` into them.
 
+**Migrating from the old `claude-sandbox` naming** (repo dir, `~/.config/claude-sandbox`,
+image tag, container labels, `sandbox-<name>-claude` volumes, `Code-sandbox` VS Code
+instance): after pulling the renamed repo, run
+
+```bash
+~/Documents/Development/agent-sandbox/bin/sandbox migrate
+sandbox regen --all
+sandbox doctor
+```
+
+`migrate` is one-time and re-runnable: it moves the machine config dir, re-tags
+the base image, moves the VS Code instance dirs, re-links the launchers, removes
+containers carrying the legacy labels, and copies each legacy state volume to
+`sandbox-<name>-agent-<agent>` (logins survive). It refuses to clobber anything
+that already exists and tells you what needs manual merging. `sandbox doctor`
+warns about legacy artifacts until they are gone.
+
+Agent CLI versions are pinned per profile (`AGENT_DEFAULT_VERSION`) and can be
+overridden per project with `SANDBOX_AGENT_VERSION` in `sandbox.env`; bump them
+there (or in the profile) and rebuild the project image to update an agent.
+
 Logins are per machine and per project, since volumes aren't synced. On each
-new machine, log in to Claude and `gh` again inside each sandbox.
+new machine, log in to the agent and `gh` again inside each sandbox.
 
 ## Command reference
 
 ```
 sandbox setup [--no-build]               install launchers, settings, extension, base image
 sandbox doctor                           check this machine (exit status 1 if something needs attention)
+sandbox migrate                          one-time migration from the legacy claude-sandbox naming
 sandbox build-base [--pull] [--no-cache] [--build-arg NAME=VALUE]...
                                          (re)build the base image, e.g. --build-arg INSTALL_RUST=0
-sandbox new <name> [--path DIR] [--cpus N] [--memory 8g] [--extensions '…']
+sandbox new <name> [--path DIR] [--agent NAME] [--cpus N] [--memory 8g] [--extensions '…'] [--networks '…']
 sandbox open <name>                      open in the sandbox VS Code instance, inside the container
 sandbox verify <name>                    run sandbox-verify in the running container
 sandbox regen <name>|--all               re-render generated configs
@@ -430,11 +482,11 @@ sandbox net-up <name>                    (internal) start the sidecar; run by in
 tests/smoke.sh [--keep]                  end-to-end check of this machine's setup
 ```
 Inside the container: `sandbox-verify`, `sandbox-guard` (checks only),
-`sandbox-credential-probe` (asks VS Code's credential relay), `claude` (always
-goes through the guard).
+`sandbox-credential-probe` (asks VS Code's credential relay), and the agent
+CLI (`claude`, `vibe`, …) — always through the guard shim.
 
 Build arguments for the base image: `INSTALL_GO=0`, `INSTALL_RUST=0`,
-`CLAUDE_CODE_VERSION=<version>`, `NODE_IMAGE=…`, `UV_IMAGE=…`. Debian's Rust is
+`NODE_IMAGE=…`, `UV_IMAGE=…`. Debian's Rust is
 1.85; if a crate needs a newer one, install it with rustup in that project's
 `Containerfile.extra`.
 
@@ -443,7 +495,7 @@ Build arguments for the base image: `INSTALL_GO=0`, `INSTALL_RUST=0`,
 **`code-sandbox: no Wayland session`**
 You're in an X11 session. Log out and pick a Wayland session at the login screen.
 
-**The Claude panel or `claude` says "refusing to start, because this container is not isolated"**
+**The agent says "refusing to start, because this container is not isolated"**
 Read the listed reasons.
 * *SSH_AUTH_SOCK / vscode-ssh-auth*, *the host returned a git credential*,
   *the host ran a password prompt*: the window was opened from a VS Code that
@@ -470,7 +522,8 @@ window, run `sandbox down <name>`, and open it again.
 **A download fails (new package registry, CDN, API)**
 Add the host to `allowlist.txt` and run `sandbox firewall <name> refresh`. If
 something that worked before stops working, its CDN IPs probably rotated, and
-`refresh` re-resolves them.
+`refresh` re-resolves them. If it's the agent's own API host, check
+`agents/<agent>/allowlist.txt` — profile lists are merged at render time.
 
 **VS Code can't install its server or extensions in the container**
 The VS Code hosts are in the base allowlist, and extensions are downloaded on
@@ -485,11 +538,21 @@ for "did not resolve" warnings.
 Move or clone the project into `~/Documents/Development/`, or change
 `SANDBOX_PROJECTS_DIR` in `~/.config/agent-sandbox/config.env`.
 
+**`sandbox new` says "unknown agent"**
+The profile directory `agents/<name>/` doesn't exist. Available profiles are
+the directories under `agents/`; set `SANDBOX_DEFAULT_AGENT` in the machine
+config or pass `--agent`.
+
 **Permission denied writing `/workspace`**
 On Podman, the project is mapped so your host user is `dev` (uid 1000) in the
 container. If you created the project folder as another user, `chown` it to
 yourself on the host. On macOS, check that the VM or Docker Desktop shares the
 projects dir.
+
+**Agent login doesn't survive a rebuild**
+Logins live in the `sandbox-<name>-agent-<profile>` volume, which survives
+rebuilds — unless you ran `sandbox rm <name> --volumes`. If the volume was
+recreated empty, log in again; profile README.md files describe the flow.
 
 ## Known limitations
 
@@ -510,15 +573,22 @@ projects dir.
   `sandbox-verify` tests them. A new VS Code or Dev Containers feature could
   add another. Keep both updated and re-run `sandbox-verify` and
   `tests/smoke.sh` after updates.
-* **The guard only guards Claude's own start.** A script the agent writes and
+* **The guard only guards the agent's own start.** A script the agent writes and
   you run in a VS Code terminal later isn't checked by it. The protection
   against that is the container, the firewall and `code-sandbox` itself.
 * **Kernel and container-runtime bugs** can allow escapes. Rootless Podman and
   SELinux (Linux), or the VM (macOS), reduce what such an escape gets you.
 * **Tokens you give the container are the agent's tokens.** Keep the GitHub PAT
   fine-grained, short-lived and backed by branch protection.
-* **`--dangerously-skip-permissions` is still in effect.** Inside the project
-  the agent can delete or rewrite anything. Commit often.
+* **Permission bypass is still in effect.** Inside the project the agent can
+  delete or rewrite anything (claude: *Bypass permissions* /
+  `--dangerously-skip-permissions`; vibe: the seeded
+  `default_approval_policy = "auto-approve"`). Commit often.
+* **Agent profile coverage varies.** The guard shim covers terminal launches
+  for every profile; whether a given VS Code extension launches through the
+  same shim is noted in each profile's README (verified for the terminal path,
+  open item for some extensions). The container boundary holds regardless — the
+  guard is a safety net, not the boundary.
 * **Only the VS Code workflow is covered by the tests up to the container.**
   `tests/smoke.sh` starts the containers with the generated configuration the
   way VS Code does, but doesn't drive the VS Code GUI.
@@ -536,6 +606,12 @@ rm -rf ~/.config/agent-sandbox ~/.config/Code-agent-sandbox ~/.vscode-agent-sand
 Project folders stay as they are. On SELinux hosts they keep the
 `container_file_t` label, which is harmless; `restorecon -R <folder>` resets it.
 
+If you migrated from `claude-sandbox`, also remove the leftovers `sandbox migrate`
+couldn't move (it reports them): the legacy image tag
+`localhost/claude-sandbox-base:latest`, any legacy volumes it kept, and
+`~/.config/claude-sandbox` / `~/.config/Code-sandbox` / `~/.vscode-sandbox` if
+they still exist.
+
 ## Repo layout
 
 ```
@@ -543,12 +619,16 @@ bin/
   sandbox                   host CLI (bash 3.2 compatible)
   code-sandbox              hardened, separate VS Code instance
 image/
-  Containerfile             polyglot base image (also used by the firewall sidecar)
-  allowlist.txt             base egress allowlist
+  Containerfile             polyglot base image, agent-agnostic (also used by the firewall sidecar)
+  allowlist.txt             base egress allowlist (GitHub, npm, PyPI, Go, crates, VS Code)
   sandbox-firewall          nftables setup, runs in the sidecar
-  sandbox-guard             fail-closed launcher for Claude (CLI shim + VS Code processWrapper)
+  sandbox-guard             fail-closed launcher for agent CLIs (shim target + VS Code processWrapper)
   sandbox-verify            isolation checks, run inside the container
   sandbox-credential-probe  asks VS Code's credential relay for host credentials
+agents/
+  README.md                 the agent profile contract
+  claude/                   Claude Code profile (profile.env, Containerfile.snippet, allowlist.txt, README.md)
+  vibe/                     Mistral Vibe profile (same files)
 templates/
   vscode-settings.json      user settings for the code-sandbox instance
   config.env                machine config (~/.config/agent-sandbox/config.env)
