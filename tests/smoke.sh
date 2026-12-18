@@ -112,11 +112,21 @@ VHOST=$( unset AGENT_VERIFY_HOSTS; . "$REPO/agents/$AGENT/profile.env" >/dev/nul
 
 DJ="$CFG/.devcontainer/devcontainer.json"
 devjson() { python3 -I -c '
-import json, sys, re
+import json, sys, re, os
 src = open(sys.argv[1]).read()
 src = "\n".join(l for l in src.splitlines() if not l.lstrip().startswith("//"))
 src = re.sub(r"\s+//[^\n\"]*$", "", src, flags=re.M)
 d = json.loads(src)
+# Mirror what Dev Containers does on the host: substitute ${localEnv:VAR}
+# (and ${localEnv:VAR:default}) from the host environment.
+def sub(x):
+    if isinstance(x, str):
+        return re.sub(r"\$\{localEnv:([A-Za-z_][A-Za-z0-9_]*)(?::([^}]*))?\}",
+                      lambda m: os.environ.get(m.group(1), m.group(2) or ""), x)
+    if isinstance(x, list): return [sub(v) for v in x]
+    if isinstance(x, dict): return {k: sub(v) for k, v in x.items()}
+    return x
+d = sub(d)
 exec(sys.argv[2])
 ' "$DJ" "$1"; }
 t "devcontainer.json is valid JSON" devjson 'pass'
@@ -127,6 +137,15 @@ t "container machine settings turn off the git credential helper and git config 
   devjson "s = d['customizations']['vscode']['settings']; assert s['dev.containers.gitCredentialHelperConfigLocation'] == 'none' and s['dev.containers.copyGitConfig'] is False"
 t "workspace mount is the canonical project path" \
   devjson "assert d['workspaceMount'].startswith('type=bind,source=$P/demo,target=/workspace')"
+# Host paths under $HOME are rendered as ${localEnv:HOME}/... so a config works
+# on machines with a different home directory; the assertions above see the
+# substituted form. Check the raw file for the portable form when applicable.
+case $P in
+  "$HOME"/*) t "workspace mount is written home-relative (portable)" grep -qF 'source=${localEnv:HOME}/' "$DJ" ;;
+esac
+case $REPO in
+  "$HOME"/*) t "initializeCommand is written home-relative (portable)" grep -qF '${localEnv:HOME}/' "$DJ" ;;
+esac
 
 cp "$CFG/sandbox.env" "$T/sandbox.env.good"
 sed -i.bak "s|^SANDBOX_PROJECT_PATH=.*|SANDBOX_PROJECT_PATH=$P/demo/..|" "$CFG/sandbox.env"

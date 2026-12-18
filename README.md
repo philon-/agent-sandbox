@@ -204,8 +204,11 @@ own bundled binary, independent of this pin (see `agents/vibe/README.md`).
 
 ## Updating / another machine
 
-The repo is shared across machines; generated configs are per machine (they
-hold absolute paths) — don't sync them.
+The repo is shared across machines. Generated configs write host paths under
+`$HOME` as `${localEnv:HOME}/…`, which Dev Containers resolves on the machine
+that opens the config — so they can be synced between machines with the same
+layout. Paths outside `$HOME` and runtime-specific flags (podman vs docker)
+still differ per machine.
 
 ```bash
 cd ~/Documents/Development/agent-sandbox && git pull
