@@ -1,4 +1,4 @@
-# claude-sandbox
+# agent-sandbox
 
 Run Claude Code (with `--dangerously-skip-permissions` if you like) inside a
 VS Code dev container that **can't reach your host**. It has no access to your
@@ -150,8 +150,8 @@ Install VS Code into `/Applications`. If it's elsewhere, set `CODE_BIN` in the m
 
 ```bash
 # 1. Get the template
-git clone <your remote>/claude-sandbox.git ~/Documents/Development/claude-sandbox
-cd ~/Documents/Development/claude-sandbox
+git clone <your remote>/agent-sandbox.git ~/Documents/Development/agent-sandbox
+cd ~/Documents/Development/agent-sandbox
 
 # 2. Install it (symlinks into ~/.local/bin, sandbox VS Code settings,
 #    the Dev Containers extension in the sandbox instance, base image build ~5 min)
@@ -168,10 +168,10 @@ tests/smoke.sh        # ~2 min; uses a throwaway dir and cleans up after itself
 | Step | Result |
 |---|---|
 | Symlinks `sandbox`, `code-sandbox` | in `~/.local/bin` (make sure it's on your `PATH`) |
-| Machine config | `~/.config/claude-sandbox/config.env`: projects dir, configs dir, runtime, defaults |
-| Sandbox VS Code settings | `~/.config/Code-sandbox/User/settings.json` (from `templates/vscode-settings.json`). If the file already exists and differs, it writes `settings.json.claude-sandbox-new` for you to merge |
-| Dev Containers extension | installed into `~/.vscode-sandbox/extensions` (the sandbox instance only) |
-| Base image | `localhost/claude-sandbox-base:latest` (Podman) or `claude-sandbox-base:latest` (Docker) |
+| Machine config | `~/.config/agent-sandbox/config.env`: projects dir, configs dir, runtime, defaults |
+| Sandbox VS Code settings | `~/.config/Code-agent-sandbox/User/settings.json` (from `templates/vscode-settings.json`). If the file already exists and differs, it writes `settings.json.agent-sandbox-new` for you to merge |
+| Dev Containers extension | installed into `~/.vscode-agent-sandbox/extensions` (the sandbox instance only) |
+| Base image | `localhost/agent-sandbox-base:latest` (Podman) or `agent-sandbox-base:latest` (Docker) |
 
 **Use `code-sandbox` only for sandboxed projects.** Don't sign in to Settings
 Sync or GitHub in that instance. Being a clean, credential-free instance is what
@@ -241,7 +241,7 @@ bar shows `Dev Container: sandbox-<name>`).
 
 2. **Log in to Claude.** Open the Claude panel and sign in, or run `claude` in the
    terminal and follow the login prompt. The login is stored in the
-   `sandbox-<name>-claude` volume, separate from your host `~/.claude`, and
+   `sandbox-<name>-agent-claude` volume, separate from your host `~/.claude`, and
    survives rebuilds. To run without permission prompts, choose *Bypass
    permissions* in the panel's mode picker, or run `claude --dangerously-skip-permissions`.
 
@@ -392,7 +392,7 @@ runtime-specific flags, so don't sync them.
 
 ```bash
 # Update the template (any machine)
-cd ~/Documents/Development/claude-sandbox && git pull
+cd ~/Documents/Development/agent-sandbox && git pull
 sandbox build-base --pull        # refresh the base image (new Claude Code, security fixes)
 sandbox regen --all              # re-render every project config
 tests/smoke.sh                   # optional: check the new version on this machine
@@ -401,12 +401,12 @@ tests/smoke.sh                   # optional: check the new version on this machi
 # "Dev Containers: Rebuild Container" so the project image uses the new base.
 
 # New machine
-git clone … ~/Documents/Development/claude-sandbox
-~/Documents/Development/claude-sandbox/bin/sandbox setup
+git clone … ~/Documents/Development/agent-sandbox
+~/Documents/Development/agent-sandbox/bin/sandbox setup
 sandbox new <name> [--path …]    # once per project
 ```
 If `sandbox setup` reports that your sandbox VS Code settings differ from the
-template, merge `settings.json.claude-sandbox-new` into them.
+template, merge `settings.json.agent-sandbox-new` into them.
 
 Logins are per machine and per project, since volumes aren't synced. On each
 new machine, log in to Claude and `gh` again inside each sandbox.
@@ -483,7 +483,7 @@ for "did not resolve" warnings.
 
 **`sandbox new` says the path is outside the projects dir**
 Move or clone the project into `~/Documents/Development/`, or change
-`SANDBOX_PROJECTS_DIR` in `~/.config/claude-sandbox/config.env`.
+`SANDBOX_PROJECTS_DIR` in `~/.config/agent-sandbox/config.env`.
 
 **Permission denied writing `/workspace`**
 On Podman, the project is mapped so your host user is `dev` (uid 1000) in the
@@ -529,9 +529,9 @@ projects dir.
 sandbox list                                   # for each project:
 sandbox rm <name> --volumes                    #   containers + login/token/cache volumes
 rm -rf ~/Documents/Development/devcontainers   # generated configs
-podman rmi localhost/claude-sandbox-base:latest   # and any localhost/vsc-* project images
+podman rmi localhost/agent-sandbox-base:latest   # and any localhost/vsc-* project images
 rm ~/.local/bin/sandbox ~/.local/bin/code-sandbox
-rm -rf ~/.config/claude-sandbox ~/.config/Code-sandbox ~/.vscode-sandbox
+rm -rf ~/.config/agent-sandbox ~/.config/Code-agent-sandbox ~/.vscode-agent-sandbox
 ```
 Project folders stay as they are. On SELinux hosts they keep the
 `container_file_t` label, which is harmless; `restorecon -R <folder>` resets it.
@@ -551,7 +551,7 @@ image/
   sandbox-credential-probe  asks VS Code's credential relay for host credentials
 templates/
   vscode-settings.json      user settings for the code-sandbox instance
-  config.env                machine config (~/.config/claude-sandbox/config.env)
+  config.env                machine config (~/.config/agent-sandbox/config.env)
   allowlist.txt             starter per-project allowlist
   Containerfile.extra       starter per-project image additions
 tests/

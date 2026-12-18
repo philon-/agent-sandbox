@@ -1,4 +1,4 @@
-# claude-sandbox base image.
+# agent-sandbox base image.
 #
 # Built on the host with `sandbox build-base`. Every project sandbox starts
 # FROM this image, and the network sidecar runs it too. The scripts that matter
@@ -93,8 +93,8 @@ ENV CLAUDE_CONFIG_DIR=/home/dev/.claude \
     GIT_CONFIG_GLOBAL=/home/dev/.config/git/config \
     SHELL=/bin/bash
 
-LABEL org.opencontainers.image.title="claude-sandbox-base" \
-      org.opencontainers.image.description="Polyglot dev image for sandboxed Claude Code sessions"
+LABEL org.opencontainers.image.title="agent-sandbox-base" \
+      org.opencontainers.image.description="Polyglot dev image for sandboxed AI agent sessions"
 
 USER dev
 WORKDIR /workspace

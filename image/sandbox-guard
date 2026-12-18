@@ -61,7 +61,7 @@ fi
 
 if [[ ${#problems[@]} -gt 0 ]]; then
   {
-    echo "claude-sandbox: refusing to start, because this container is not isolated from the host:"
+    echo "agent-sandbox: refusing to start, because this container is not isolated from the host:"
     for p in "${problems[@]}"; do echo "  - $p"; done
     echo "Fix the setup (see README > Troubleshooting) and run 'sandbox-verify' to check."
   } >&2

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# tests/smoke.sh: end-to-end checks for claude-sandbox on this machine.
+# tests/smoke.sh: end-to-end checks for agent-sandbox on this machine.
 #
 # Uses a throwaway projects/configs dir (your real ones aren't touched), runs the
 # CLI's validation, starts a real firewall sidecar, and starts a dev container
@@ -23,13 +23,13 @@ if [ -n "${SMOKE_DIR:-}" ]; then
   [ ! -e "$SMOKE_DIR" ] || { echo "SMOKE_DIR $SMOKE_DIR already exists" >&2; exit 2; }
   mkdir -p "$SMOKE_DIR"; T=$(cd -P "$SMOKE_DIR" && pwd)
 else
-  T=$(cd -P "$(mktemp -d "${TMPDIR:-/tmp}/claude-sandbox-smoke.XXXXXX")" && pwd)
+  T=$(cd -P "$(mktemp -d "${TMPDIR:-/tmp}/agent-sandbox-smoke.XXXXXX")" && pwd)
 fi
 NAME="smoke-$(date +%s)-$$"
 NAME=${NAME:0:40}
 NET="sandbox-$NAME-net"
 DEV="sandbox-$NAME-dev"
-IMG="localhost/claude-sandbox-smoke-$NAME"
+IMG="localhost/agent-sandbox-smoke-$NAME"
 
 export SANDBOX_CONFIG_FILE="$T/config.env"
 export SANDBOX_PROJECTS_DIR="$T/projects"
@@ -41,7 +41,7 @@ if [ -n "${SANDBOX_RUNTIME:-}" ]; then RT=$SANDBOX_RUNTIME
 elif command -v podman >/dev/null 2>&1; then RT=podman
 else RT=docker; fi
 export SANDBOX_RUNTIME=$RT
-if [ "$RT" = podman ]; then BASE=localhost/claude-sandbox-base:latest; else BASE=claude-sandbox-base:latest; fi
+if [ "$RT" = podman ]; then BASE=localhost/agent-sandbox-base:latest; else BASE=agent-sandbox-base:latest; fi
 
 pass=0 fail=0 skip=0
 ok()   { printf '  \033[32mPASS\033[0m  %s\n' "$1"; pass=$((pass + 1)); }
@@ -62,13 +62,13 @@ cleanup() {
   "$RT" rm -f "$DEV" >/dev/null 2>&1
   [ -f "$CFG/sandbox.env" ] && sb rm "$NAME" --volumes >/dev/null 2>&1
   "$RT" rm -f "$NET" >/dev/null 2>&1
-  "$RT" volume rm -f "sandbox-$NAME-claude" "sandbox-$NAME-config" "sandbox-$NAME-cache" >/dev/null 2>&1
+  "$RT" volume rm -f "sandbox-$NAME-agent-claude" "sandbox-$NAME-config" "sandbox-$NAME-cache" >/dev/null 2>&1
   "$RT" rmi -f "$IMG" >/dev/null 2>&1
   rm -rf "$T"
 }
 trap cleanup EXIT
 
-echo "claude-sandbox smoke test ($RT, scratch dir $T)"
+echo "agent-sandbox smoke test ($RT, scratch dir $T)"
 
 # --------------------------------------------------------------------------
 echo "== Static checks"
@@ -93,7 +93,7 @@ f "refuses '..' that resolves to the projects dir"     sb new "$NAME" --path "$P
 f "refuses a symlink that points outside (to HOME)"    sb new "$NAME" --path "$P/link-to-home"
 f "refuses a hidden folder in the projects dir"        sb new "$NAME" --path "$P/.hidden"
 f "refuses the configs dir"                            sb new "$NAME" --path "$SANDBOX_CONFIGS_DIR"
-f "refuses the claude-sandbox repo"                    sb new "$NAME" --path "$REPO"
+f "refuses the agent-sandbox repo"                    sb new "$NAME" --path "$REPO"
 f "refuses a bad --cpus value"                         sb new "$NAME" --path "$P/demo" --cpus lots
 ( export SANDBOX_PROJECTS_DIR="$HOME"; f "refuses SANDBOX_PROJECTS_DIR=\$HOME" sb new "$NAME" --path "$HOME/Documents" )
 f "refuses an invalid name"                            sb new "Bad_Name" --path "$P/demo"
@@ -275,8 +275,8 @@ example.com\
   # Replace the sidecar with one carrying an old fingerprint (as after a base image rebuild).
   "$RT" rm -f "$DEV" >/dev/null; "$RT" rm -f "$NET" >/dev/null
   z=""; command -v selinuxenabled >/dev/null 2>&1 && selinuxenabled && z=",z"
-  stale=(run -d --name "$NET" --label "claude-sandbox=$NAME" --label claude-sandbox.role=net
-    --label claude-sandbox.netspec=stale --user 0 --cap-drop=ALL --cap-add=NET_ADMIN
+  stale=(run -d --name "$NET" --label "agent-sandbox=$NAME" --label agent-sandbox.role=net
+    --label agent-sandbox.netspec=stale --user 0 --cap-drop=ALL --cap-add=NET_ADMIN
     --security-opt=no-new-privileges --read-only --tmpfs /run --tmpfs /tmp
     -v "$CFG:/etc/sandbox/project:ro$z" --entrypoint /usr/local/bin/sandbox-firewall)
   [ "$RT" = podman ] && stale+=(--network "pasta:--no-map-gw,-T,none,-U,none")
@@ -289,12 +289,12 @@ example.com\
   t "sandbox down stops everything" sb down "$NAME"
   t "net-up then replaces the outdated sidecar" sb net-up "$NAME"
   has "  (replaced)" 'replacing outdated firewall sidecar'
-  t "  the new sidecar has the current fingerprint" sh -c "[ \"\$($RT inspect -f '{{index .Config.Labels \"claude-sandbox.netspec\"}}' $NET)\" != stale ]"
+  t "  the new sidecar has the current fingerprint" sh -c "[ \"\$($RT inspect -f '{{index .Config.Labels \"agent-sandbox.netspec\"}}' $NET)\" != stale ]"
   t "  the stale dev container was removed" sh -c "[ -z \"\$($RT ps -aq --filter name=^$DEV\$)\" ]"
 
   echo "== Cleanup"
   t "sandbox rm --volumes removes containers and volumes" sb rm "$NAME" --volumes
-  t "  no containers left" sh -c "[ -z \"\$($RT ps -aq --filter label=claude-sandbox=$NAME)\" ]"
+  t "  no containers left" sh -c "[ -z \"\$($RT ps -aq --filter label=agent-sandbox=$NAME)\" ]"
   t "  no volumes left" sh -c "! $RT volume ls --format '{{.Name}}' | grep -q '^sandbox-$NAME-'"
 fi
 

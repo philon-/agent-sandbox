@@ -1,5 +1,5 @@
 # Project-specific additions to the base image. They are inserted after
-# "FROM claude-sandbox-base" (running as root) and followed by "USER dev".
+# "FROM agent-sandbox-base" (running as root) and followed by "USER dev".
 #
 # This runs at build time on the host's normal network, not behind the
 # sandbox firewall. The agent can't edit this file: it lives in the configs dir.

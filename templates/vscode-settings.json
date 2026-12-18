@@ -1,5 +1,5 @@
 {
-  // claude-sandbox: user settings for the separate "code-sandbox" VS Code instance.
+  // agent-sandbox: user settings for the separate "code-sandbox" VS Code instance.
   // Written by `sandbox setup`. Use this instance only for sandboxed projects.
 
   "dev.containers.dockerPath": "__RUNTIME__",

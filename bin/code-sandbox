@@ -21,11 +21,11 @@
 #        code-sandbox --test-exec CMD [ARG]  run CMD with the sanitized environment (for tests)
 set -euo pipefail
 
-CONFIG_FILE=${SANDBOX_CONFIG_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-sandbox/config.env}
+CONFIG_FILE=${SANDBOX_CONFIG_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/agent-sandbox/config.env}
 # shellcheck disable=SC1090
 [ -f "$CONFIG_FILE" ] && . "$CONFIG_FILE"
-: "${SANDBOX_VSCODE_DATA_DIR:=$HOME/.config/Code-sandbox}"
-: "${SANDBOX_VSCODE_EXTENSIONS_DIR:=$HOME/.vscode-sandbox/extensions}"
+: "${SANDBOX_VSCODE_DATA_DIR:=$HOME/.config/Code-agent-sandbox}"
+: "${SANDBOX_VSCODE_EXTENSIONS_DIR:=$HOME/.vscode-agent-sandbox/extensions}"
 
 die() { echo "code-sandbox: $*" >&2; exit 1; }
 
@@ -91,17 +91,17 @@ export GIT_CONFIG_COUNT=2 \
 # without a ~/.docker/config.json. These stubs answer "not found" instead.
 # (Inline "auth" entries in ~/.docker/config.json are read directly and can't be
 # blocked here; `sandbox doctor` warns about them.)
-stubs="$SANDBOX_VSCODE_DATA_DIR/claude-sandbox-bin"
+stubs="$SANDBOX_VSCODE_DATA_DIR/agent-sandbox-bin"
 mkdir -p "$stubs"
 for h in desktop osxkeychain secretservice pass wincred ecr-login gcloud acr-env; do
   f="$stubs/docker-credential-$h"
   cat >"$f" <<'EOF'
 #!/bin/sh
-# claude-sandbox stub: Docker registry credentials are not available to sandboxed VS Code.
+# agent-sandbox stub: Docker registry credentials are not available to sandboxed VS Code.
 case "${1:-}" in
   list) echo '{}' ;;
   get) cat >/dev/null; echo 'credentials not found in native keychain'; exit 1 ;;
-  *) cat >/dev/null; echo 'claude-sandbox: Docker credential helpers are disabled in code-sandbox' >&2; exit 1 ;;
+  *) cat >/dev/null; echo 'agent-sandbox: Docker credential helpers are disabled in code-sandbox' >&2; exit 1 ;;
 esac
 EOF
   chmod 0755 "$f"
