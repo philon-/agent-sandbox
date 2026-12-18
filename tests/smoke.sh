@@ -111,7 +111,10 @@ VHOST=$( unset AGENT_VERIFY_HOSTS; . "$REPO/agents/$AGENT/profile.env" >/dev/nul
 [ -n "$VHOST" ] || VHOST=github.com
 
 DJ="$CFG/.devcontainer/devcontainer.json"
-devjson() { python3 -I -c '
+# devjson_file FILE CODE: parse a generated devcontainer.json (strip // comments,
+# substitute ${localEnv:...} like Dev Containers does on the host), then run CODE
+# with the parsed object as `d`. devjson CODE: same for the main sandbox's file.
+devjson_file() { python3 -I -c '
 import json, sys, re, os
 src = open(sys.argv[1]).read()
 src = "\n".join(l for l in src.splitlines() if not l.lstrip().startswith("//"))
@@ -128,7 +131,8 @@ def sub(x):
     return x
 d = sub(d)
 exec(sys.argv[2])
-' "$DJ" "$1"; }
+' "$1" "$2"; }
+devjson() { devjson_file "$DJ" "$1"; }
 t "devcontainer.json is valid JSON" devjson 'pass'
 t "dev container drops all capabilities and sets no-new-privileges" \
   devjson 'assert "--cap-drop=ALL" in d["runArgs"] and "--security-opt=no-new-privileges" in d["runArgs"]'
@@ -186,13 +190,7 @@ for pd in "$REPO"/agents/*/; do
     t "  agent allowlist generated" test -f "$pcfg/allowlist.agents.txt"
     t "  Containerfile includes the profile snippet" \
       grep -q "begin agent profile: $a" "$pcfg/.devcontainer/Containerfile"
-    t "  devcontainer.json is valid JSON" python3 -I -c '
-import json, sys, re
-src = open(sys.argv[1]).read()
-src = "\n".join(l for l in src.splitlines() if not l.lstrip().startswith("//"))
-src = re.sub(r"\s+//[^\n\"]*$", "", src, flags=re.M)
-json.loads(src)
-' "$pcfg/.devcontainer/devcontainer.json"
+    t "  devcontainer.json is valid JSON" devjson_file "$pcfg/.devcontainer/devcontainer.json" 'pass'
   fi
   sb rm "$pn" --volumes >/dev/null 2>&1
   rm -rf "$pcfg"

@@ -196,9 +196,6 @@ self_test() {
     log "FATAL: $PROBE_HOST is reachable (another allowlisted name may share its addresses), so egress is not restricted as expected"
     return 1
   fi
-  if ! curl -sS -o /dev/null --max-time 10 https://api.anthropic.com 2>/dev/null; then
-    log "WARNING: api.anthropic.com is not reachable (offline? DNS?). Claude will not work until it is."
-  fi
   log "self-test passed"
 }
 
