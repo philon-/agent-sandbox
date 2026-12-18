@@ -815,6 +815,18 @@ cmd_migrate() {
   # 1. Machine config dir.
   if [ -d "$old_cfg_dir" ]; then
     migrate_dir "$old_cfg_dir" "$new_cfg_dir"
+    # The moved config still carries the old default paths, and its
+    # ": \"${VAR:=default}\"" lines win over this script's own defaults (the
+    # config is sourced first). Rewrite the old names so the migrated config
+    # points at the moved directories; custom values are preserved unless they
+    # mention the old names, which is exactly what was moved.
+    if [ -f "$new_cfg_dir/config.env" ]; then
+      sed -i '' -e 's|claude-sandbox|agent-sandbox|g' \
+                -e 's|Code-sandbox|Code-agent-sandbox|g' \
+                -e 's|\.vscode-sandbox|.vscode-agent-sandbox|g' \
+        "$new_cfg_dir/config.env" \
+        && info "updated old default paths in $new_cfg_dir/config.env"
+    fi
   else
     info "no legacy config dir $old_cfg_dir (already migrated or never installed)"
   fi
