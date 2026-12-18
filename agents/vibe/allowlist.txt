@@ -1,0 +1,18 @@
+# Egress allowlist for the vibe agent profile (Mistral Vibe).
+#
+# Hosts taken from vibe/setup/auth/_oidc_config.py in mistralai/mistral-vibe:
+# the OIDC issuer, the API audience, the first-party web origins and the
+# regional API origins. Telemetry is disabled by the seeded config.toml; if
+# you enable it, its endpoint derives from the configured provider.
+#
+# Sign-in note: in a headless container the browser flow cannot receive its
+# localhost callback, so Vibe falls back to the device flow — open the printed
+# URL on your HOST browser and enter the code. All of that stays on the hosts
+# below.
+
+api.mistral.ai
+auth.mistral.ai
+console.mistral.ai
+chat.mistral.ai
+api.eu.mistral.ai
+api.us.mistral.ai

@@ -1,0 +1,29 @@
+# Mistral Vibe CLI, installed by the vibe agent profile.
+#
+# Installed with pip into a venv (not `uv tool install`): the uv binary is a
+# musl-static build whose DNS resolver fails against some podman machine VMs'
+# DNS, while glibc-based tools resolve fine. The venv lives in root-owned,
+# world-readable /opt, so the dev user can run Vibe but not modify it
+# (self-update attempts fail harmlessly and cannot replace the guard shim).
+# The base image's Python 3.13 satisfies Vibe's 3.12+ requirement. The version
+# placeholder is substituted by `sandbox render` (SANDBOX_AGENT_VERSION in
+# sandbox.env, else AGENT_DEFAULT_VERSION from profile.env).
+#
+# The real binary is symlinked into /usr/local/libexec (off PATH).
+# /usr/local/bin/vibe is a shim that seeds a first-run config if none exists
+# and then always goes through sandbox-guard. The same seed is also written to
+# /home/dev/.vibe in the image, which populates the fresh state volume on
+# first start.
+RUN python3 -m venv /opt/vibe-venv \
+ && /opt/vibe-venv/bin/pip install --no-cache-dir "mistral-vibe==__AGENT_VERSION__" \
+ && mkdir -p /usr/local/libexec /etc/sandbox/seeds/vibe /home/dev/.vibe \
+ && ln -sf /opt/vibe-venv/bin/vibe /usr/local/libexec/vibe \
+ && printf '%s\n' \
+      '# Seeded by the agent-sandbox vibe profile (first start only; edit freely).' \
+      'enable_telemetry = false' \
+      'default_approval_policy = "auto-approve"' \
+      > /etc/sandbox/seeds/vibe/config.toml \
+ && cp /etc/sandbox/seeds/vibe/config.toml /home/dev/.vibe/config.toml \
+ && chown -R dev:dev /home/dev/.vibe \
+ && printf '#!/bin/sh\n# agent-sandbox vibe shim: seed a first-run config, then launch through the guard.\nvh=${VIBE_HOME:-$HOME/.vibe}\nif [ ! -f "$vh/config.toml" ] && [ -f /etc/sandbox/seeds/vibe/config.toml ]; then\n  mkdir -p "$vh" 2>/dev/null && cp /etc/sandbox/seeds/vibe/config.toml "$vh/config.toml" 2>/dev/null\nfi\nexec /usr/local/bin/sandbox-guard /usr/local/libexec/vibe "$@"\n' > /usr/local/bin/vibe \
+ && chmod 0755 /usr/local/bin/vibe
