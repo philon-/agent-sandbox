@@ -62,7 +62,11 @@ cleanup() {
   "$RT" rm -f "$DEV" >/dev/null 2>&1
   [ -f "$CFG/sandbox.env" ] && sb rm "$NAME" --volumes >/dev/null 2>&1
   "$RT" rm -f "$NET" >/dev/null 2>&1
-  "$RT" volume rm -f "sandbox-$NAME-agent-claude" "sandbox-$NAME-config" "sandbox-$NAME-cache" >/dev/null 2>&1
+  # Backstop volume removal, agent-name agnostic (sb rm above handles the normal path).
+  if grep -q "^sandbox-$NAME-" <<< "$("$RT" volume ls -q 2>/dev/null)"; then
+    # shellcheck disable=SC2046 # word splitting intended: one arg per volume
+    "$RT" volume rm -f $("$RT" volume ls -q | grep "^sandbox-$NAME-") >/dev/null 2>&1
+  fi
   "$RT" rmi -f "$IMG" >/dev/null 2>&1
   rm -rf "$T"
 }
@@ -72,7 +76,7 @@ echo "agent-sandbox smoke test ($RT, scratch dir $T)"
 
 # --------------------------------------------------------------------------
 echo "== Static checks"
-for s in "$REPO"/bin/* "$REPO"/image/sandbox-* "$REPO"/tests/*.sh; do
+for s in "$REPO"/bin/* "$REPO"/image/sandbox-* "$REPO"/tests/*.sh "$REPO"/agents/*/profile.env; do
   t "bash -n $(basename "$s")" bash -n "$s"
 done
 if command -v shellcheck >/dev/null 2>&1; then
@@ -98,6 +102,13 @@ f "refuses a bad --cpus value"                         sb new "$NAME" --path "$P
 ( export SANDBOX_PROJECTS_DIR="$HOME"; f "refuses SANDBOX_PROJECTS_DIR=\$HOME" sb new "$NAME" --path "$HOME/Documents" )
 f "refuses an invalid name"                            sb new "Bad_Name" --path "$P/demo"
 t "creates a sandbox for a normal project"             sb new "$NAME" --path "$P/demo"
+
+# The main sandbox's agent and its first verify host, for the reachability
+# checks below (was hardcoded to api.anthropic.com when Claude was the only agent).
+AGENT=$( unset SANDBOX_AGENT; . "$CFG/sandbox.env" >/dev/null 2>&1; echo "${SANDBOX_AGENT:-claude}" )
+# shellcheck disable=SC1090 # non-constant source: the agent profile chosen above
+VHOST=$( unset AGENT_VERIFY_HOSTS; . "$REPO/agents/$AGENT/profile.env" >/dev/null 2>&1; echo "${AGENT_VERIFY_HOSTS%% *}" )
+[ -n "$VHOST" ] || VHOST=github.com
 
 DJ="$CFG/.devcontainer/devcontainer.json"
 devjson() { python3 -I -c '
@@ -133,6 +144,40 @@ t "list survives a broken config" sb list
 has "list shows the broken config as invalid" 'zz-broken .*invalid config'
 rm -rf "$SANDBOX_CONFIGS_DIR/zz-broken"
 f "build-base rejects unknown options" sb build-base --bogus
+
+# --------------------------------------------------------------------------
+echo "== Agent profiles"
+f "refuses an unknown agent" sb new "badagent-$$" --path "$P/demo" --agent nope
+rm -rf "$SANDBOX_CONFIGS_DIR/badagent-$$"
+for pd in "$REPO"/agents/*/; do
+  a=$(basename "$pd")
+  [ -f "$pd/profile.env" ] || continue
+  pn="prof-$a-$$"; pn=${pn:0:40}
+  pcfg="$SANDBOX_CONFIGS_DIR/$pn"
+  t "sandbox new --agent $a renders" sb new "$pn" --path "$P/demo" --agent "$a"
+  if [ -f "$pcfg/.devcontainer/devcontainer.json" ]; then
+    # Profile values must show up in the generated config (state dir, extensions).
+    pvals=$( unset AGENT_STATE_DIR AGENT_EXTENSIONS; . "$pd/profile.env" >/dev/null 2>&1; \
+             echo "${AGENT_STATE_DIR:-} ${AGENT_EXTENSIONS:-}" )
+    for pv in $pvals; do
+      t "  rendered config mentions '$pv'" grep -q -- "$pv" "$pcfg/.devcontainer/devcontainer.json"
+    done
+    t "  state volume is sandbox-$pn-agent-$a" \
+      grep -q "sandbox-$pn-agent-$a" "$pcfg/.devcontainer/devcontainer.json"
+    t "  agent allowlist generated" test -f "$pcfg/allowlist.agents.txt"
+    t "  Containerfile includes the profile snippet" \
+      grep -q "begin agent profile: $a" "$pcfg/.devcontainer/Containerfile"
+    t "  devcontainer.json is valid JSON" python3 -I -c '
+import json, sys, re
+src = open(sys.argv[1]).read()
+src = "\n".join(l for l in src.splitlines() if not l.lstrip().startswith("//"))
+src = re.sub(r"\s+//[^\n\"]*$", "", src, flags=re.M)
+json.loads(src)
+' "$pcfg/.devcontainer/devcontainer.json"
+  fi
+  sb rm "$pn" --volumes >/dev/null 2>&1
+  rm -rf "$pcfg"
+done
 
 # --------------------------------------------------------------------------
 echo "== code-sandbox environment"
@@ -236,8 +281,8 @@ PY
   "$RT" exec -u dev "$DEV" sh -c 'pkill -f "[f]ake-relay.py"; rm -f /tmp/vscode-remote-containers-ipc-smoke.sock /tmp/fake-relay.py' >/dev/null 2>&1
 
   echo "== Allowlist changes"
-  online=0; dexec curl -sS -o /dev/null --max-time 10 https://api.anthropic.com >/dev/null 2>&1 && online=1
-  [ $online = 1 ] || skp "api.anthropic.com not reachable; skipping reachability checks"
+  online=0; dexec curl -sS -o /dev/null --max-time 10 "https://$VHOST" >/dev/null 2>&1 && online=1
+  [ $online = 1 ] || skp "$VHOST not reachable; skipping reachability checks"
   # sed -i replaces the file (new inode), like most editors do.
   sed -i.bak '$a\
 203.0.113.7\
@@ -258,11 +303,11 @@ example.com\
   echo 1.1.1.0/24 >>"$CFG/allowlist.txt"
   f "refresh refuses an entry that covers the 1.1.1.1 probe" sb firewall "$NAME" refresh
   if [ $online = 1 ]; then
-    f "  and then blocks all egress" dexec curl -sS -o /dev/null --max-time 5 https://api.anthropic.com
+    f "  and then blocks all egress" dexec curl -sS -o /dev/null --max-time 5 "https://$VHOST"
   fi
   cp "$CFG/allowlist.txt.bak" "$CFG/allowlist.txt"
   t "refresh with the original allowlist works again" sb firewall "$NAME" refresh
-  [ $online = 1 ] && t "  and egress to allowlisted hosts is back" dexec curl -sS -o /dev/null --max-time 10 https://api.anthropic.com
+  [ $online = 1 ] && t "  and egress to allowlisted hosts is back" dexec curl -sS -o /dev/null --max-time 10 "https://$VHOST"
 
   echo "== Fail closed and recovery"
   "$RT" stop -t 2 "$NET" >/dev/null 2>&1

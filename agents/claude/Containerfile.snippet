@@ -1,0 +1,17 @@
+# Claude Code CLI for terminal use, installed by the claude agent profile.
+# (The VS Code extension uses its own bundled binary, launched through
+# sandbox-guard via the claudeCode.claudeProcessWrapper setting from
+# profile.env.) The real binary is moved off PATH, and `claude` becomes a shim
+# that always goes through the guard. The version placeholder in the npm
+# install below is substituted by `sandbox render` (SANDBOX_AGENT_VERSION in
+# sandbox.env, else AGENT_DEFAULT_VERSION from profile.env).
+RUN npm install -g "@anthropic-ai/claude-code@__AGENT_VERSION__" \
+ && real="$(readlink -f /usr/local/bin/claude)" \
+ && mkdir -p /usr/local/libexec \
+ && ln -sf "$real" /usr/local/libexec/claude-real \
+ && rm /usr/local/bin/claude \
+ && printf '#!/bin/sh\nexec /usr/local/bin/sandbox-guard /usr/local/libexec/claude-real "$@"\n' > /usr/local/bin/claude \
+ && chmod 0755 /usr/local/bin/claude \
+ && npm cache clean --force
+
+ENV DISABLE_AUTOUPDATER=1

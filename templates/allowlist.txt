@@ -1,6 +1,7 @@
 # Extra outbound destinations for this sandbox, one per line. They are added to
-# the base list in agent-sandbox/image/allowlist.txt (Claude, GitHub, npm/yarn,
-# PyPI, Go, crates, VS Code).
+# the base list in agent-sandbox/image/allowlist.txt (GitHub, npm/yarn, PyPI,
+# Go, crates, VS Code) and to the selected agent profile's list
+# (agents/<agent>/allowlist.txt).
 #
 # After editing, apply without restarting:  sandbox firewall <name> refresh
 #

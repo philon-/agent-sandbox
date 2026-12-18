@@ -8,6 +8,10 @@
 # SANDBOX_VERIFY_ALLOWED: space-separated IPv4 addresses/CIDRs from the
 # project's allowlist (set by `sandbox verify`). Private addresses covered by it
 # are expected to be reachable, so they are skipped instead of failing.
+#
+# SANDBOX_VERIFY_OPEN: space-separated hosts that must be reachable (set by
+# `sandbox verify` from the agent profile's AGENT_VERIFY_HOSTS plus generic
+# hosts). Defaults to github.com and registry.npmjs.org.
 set -u
 
 pass=0 fail=0 warn=0
@@ -125,9 +129,9 @@ if ip -6 addr show scope global 2>/dev/null | grep -q inet6; then
 else
   ok "no global IPv6 address"
 fi
-expect_open "api.anthropic.com" https://api.anthropic.com
-expect_open "github.com" https://github.com
-expect_open "registry.npmjs.org" https://registry.npmjs.org
+for h in ${SANDBOX_VERIFY_OPEN:-github.com registry.npmjs.org}; do
+  expect_open "$h" "https://$h"
+done
 
 echo
 echo "Result: $pass passed, $warn warnings, $fail failed"

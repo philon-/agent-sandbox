@@ -1,5 +1,6 @@
 # Base egress allowlist for every sandbox. Each project adds its own entries in
-# <configs-dir>/<name>/allowlist.txt.
+# <configs-dir>/<name>/allowlist.txt, and the selected agent profile adds its
+# own (agents/<agent>/allowlist.txt, rendered to <configs-dir>/<name>/allowlist.agents.txt).
 #
 # The firewall sidecar resolves these names to IPv4 addresses when it starts,
 # and again on `sandbox firewall <name> refresh`. It filters by IP, so a CDN
@@ -14,15 +15,6 @@
 #   @github            GitHub's published web/api/git ranges (api.github.com/meta)
 # Private, link-local and CGNAT ranges are always blocked unless an entry lists
 # them as an explicit IP/CIDR in a project allowlist.
-
-# Claude Code: API, login, telemetry and error reporting
-api.anthropic.com
-claude.ai
-platform.claude.com
-console.anthropic.com
-statsig.anthropic.com
-statsig.com
-sentry.io
 
 # GitHub: git over HTTPS, gh CLI, release downloads
 @github

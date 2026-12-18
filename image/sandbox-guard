@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
-# sandbox-guard: fail-closed launcher for Claude inside the sandbox.
+# sandbox-guard: fail-closed launcher for agent CLIs inside the sandbox.
 #
 # Usage: sandbox-guard [command [args...]]
 #   With no command it only runs the checks (exit 0 = OK).
 #
-# Both the `claude` CLI shim and the VS Code extension (through the
-# claudeCode.claudeProcessWrapper setting) start Claude through this script.
-# If the container can reach anything that belongs to the host (forwarded SSH
-# or GPG agents, display sockets, container-engine sockets, host credentials
-# through VS Code, capabilities, an open network), Claude is not started.
+# Agent profiles wire their CLI through this script: the terminal shim
+# (installed by the profile's Containerfile.snippet) and, where the agent has a
+# VS Code extension with a process-wrapper setting, that setting too (see the
+# profile's AGENT_SETTINGS). If the container can reach anything that belongs
+# to the host (forwarded SSH or GPG agents, display sockets, container-engine
+# sockets, host credentials through VS Code, capabilities, an open network),
+# the agent is not started.
 #
 # This is a safety net that catches a misconfigured launch. It is not the
-# boundary: code that Claude writes and you later run in a VS Code terminal
+# boundary: code that the agent writes and you later run in a VS Code terminal
 # doesn't go through it. The boundary is the container + firewall + code-sandbox.
 set -u
 
@@ -70,7 +72,7 @@ fi
 
 [[ $# -eq 0 ]] && { echo "sandbox-guard: OK"; exit 0; }
 
-# Remove VS Code's askpass/IPC variables so git inside Claude can't ask the
+# Remove VS Code's askpass/IPC variables so git inside the agent can't ask the
 # editor for credentials.
 unset GIT_ASKPASS SSH_ASKPASS VSCODE_GIT_ASKPASS_NODE VSCODE_GIT_ASKPASS_MAIN \
       VSCODE_GIT_ASKPASS_EXTRA_ARGS VSCODE_GIT_IPC_HANDLE

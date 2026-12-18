@@ -11,4 +11,4 @@
 #  && rm -rf /var/lib/apt/lists/*
 #
 # Don't install gnupg/gpg-agent (VS Code would forward your host gpg-agent; the
-# guard refuses to start Claude if gpgconf exists) or sudo.
+# guard refuses to start the agent if gpgconf exists) or sudo.
