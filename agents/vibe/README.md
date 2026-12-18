@@ -22,10 +22,12 @@
   - API key: put `MISTRAL_API_KEY=...` in `/home/dev/.vibe/.env` (create a
     key in console.mistral.ai). Fine-grained and short-lived, like the GitHub
     token advice in the top-level README.
-- Launch paths: the `vibe` shim (terminal, and the VS Code extension, which
-  drives the `vibe` binary on PATH) always goes through `sandbox-guard`.
-  Open item to verify on first use: whether the extension spawns the PATH
-  binary or a bundled one — if bundled, extension-launched sessions bypass the
-  guard (the container boundary still holds; the guard is only a safety net).
+- Launch paths: the `vibe` shim (terminal) always goes through `sandbox-guard`.
+  Verified with mistralai.mistral-vibe-code 1.30.0: the VS Code extension does
+  NOT drive the PATH binary — it spawns its own bundled copy
+  (`bin/_internal/vibe`, mistral_vibe 3.1.3, plus `bin/vibe-acp`), so
+  extension-launched sessions bypass the guard and run whatever vibe version
+  the extension bundles, independent of `SANDBOX_AGENT_VERSION`. The container
+  boundary still holds; the guard is only a safety net.
 - Egress: api.mistral.ai plus the auth/web/regional hosts in allowlist.txt
   (from Vibe's OIDC config). Model catalog and API calls go to api.mistral.ai.
